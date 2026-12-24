@@ -75,7 +75,36 @@ namespace PowerHUB.Utils
                     builder.Append(item.Key).Append('=').Append(item.Value).AppendLine();
                 }
             }
-            File.WriteAllText(path, builder.ToString(), new UTF8Encoding(false));
+            string directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                Directory.CreateDirectory(directory);
+
+            string temp = Path.Combine(string.IsNullOrEmpty(directory) ? "." : directory,
+                "." + Path.GetFileName(path) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                File.WriteAllText(temp, builder.ToString(), new UTF8Encoding(false));
+                if (File.Exists(path))
+                {
+                    try { File.Replace(temp, path, null); }
+                    catch
+                    {
+                        File.Copy(temp, path, true);
+                        File.Delete(temp);
+                    }
+                }
+                else
+                {
+                    File.Move(temp, path);
+                }
+            }
+            finally
+            {
+                if (File.Exists(temp))
+                {
+                    try { File.Delete(temp); } catch { }
+                }
+            }
         }
     }
 }

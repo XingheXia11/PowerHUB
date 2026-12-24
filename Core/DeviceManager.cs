@@ -9,28 +9,32 @@ namespace PowerHUB.Core
 {
     public sealed class DeviceManager : IDisposable
     {
+        private const int StopJoinMs = 200; // 等轮询线程收尾的上限；超时就放手，它是后台线程，随进程一起退出
+
         private readonly object sync = new object();
-        private readonly List<IBatteryProvider> providers = new List<IBatteryProvider>();
+        private readonly object lifecycle = new object();
+        // providers 整体替换引用，轮询线程不会读到改了一半的列表
+        private volatile List<IBatteryProvider> providers;
         private readonly Dictionary<string, BatteryReading> lastKnown = new Dictionary<string, BatteryReading>();
         private readonly Dictionary<string, bool> lowNotified = new Dictionary<string, bool>();
-        private readonly int intervalMs;
-        private readonly bool keepLastReading;
-        private readonly bool showDisconnected;
-        private bool lowBatteryAlert;
-        private int lowBatteryThreshold = 20;
-        private readonly ManualResetEvent wake = new ManualResetEvent(false);
+        private volatile int intervalMs;
+        private volatile bool keepLastReading;
+        private volatile bool showDisconnected;
+        private volatile bool lowBatteryAlert;
+        private volatile int lowBatteryThreshold = 20;
+        // AutoResetEvent：等待与复位是原子操作，轮询刚结束、尚未再次等待时到达的唤醒请求不会丢
+        private readonly AutoResetEvent wake = new AutoResetEvent(false);
         private Thread worker;
         private volatile bool stopping;
+        private bool disposed;
         private List<BatteryReading> snapshot = new List<BatteryReading>();
 
-        public DeviceManager(int refreshSeconds, bool keepLastReading, bool showDisconnected, bool standardHidBattery)
+        public DeviceManager(int refreshSeconds, bool keepLastReading, bool showDisconnected)
         {
             intervalMs = Math.Max(5, refreshSeconds) * 1000;
             this.keepLastReading = keepLastReading;
             this.showDisconnected = showDisconnected;
-            providers.Add(new MchoseBatteryProvider());
-            providers.Add(new AtkBatteryProvider());
-            if (standardHidBattery) providers.Add(new StandardHidBatteryProvider());
+            providers = BuildProviders();
         }
 
         public event EventHandler Updated;
@@ -60,13 +64,27 @@ namespace PowerHUB.Core
 
         public void Start()
         {
-            if (worker != null) return;
-            stopping = false;
-            worker = new Thread(Loop);
-            worker.IsBackground = true;
-            worker.Name = "PowerHUB.DeviceManager";
-            worker.Start();
+            lock (lifecycle)
+            {
+                if (disposed) throw new ObjectDisposedException("DeviceManager");
+                if (worker != null) return;
+                stopping = false;
+                worker = new Thread(Loop);
+                worker.IsBackground = true;
+                worker.Name = "PowerHUB.DeviceManager";
+                worker.Start();
+            }
             Logger.Info("设备监控已启动，轮询间隔 " + intervalMs + " ms");
+        }
+
+        // 运行中修改设置：只换参数并立刻补一轮轮询。不重启线程——重启要在调用方（UI）线程上 Join，
+        // 而轮询线程正卡在设备查询里时 Join 会让面板冻结；顺带保留了上次读数等状态。
+        public void Reconfigure(int refreshSeconds, bool keepLastReading, bool showDisconnected)
+        {
+            intervalMs = Math.Max(5, refreshSeconds) * 1000;
+            this.keepLastReading = keepLastReading;
+            this.showDisconnected = showDisconnected;
+            wake.Set();
         }
 
         public void RequestRefresh()
@@ -76,44 +94,89 @@ namespace PowerHUB.Core
 
         public void Stop()
         {
-            stopping = true;
-            wake.Set();
-            Thread thread = worker;
-            if (thread != null)
+            Thread thread;
+            lock (lifecycle)
             {
-                try { thread.Join(5000); } catch { }
+                stopping = true;
+                thread = worker;
+                if (thread == null) return;
+                wake.Set();
             }
-            worker = null;
+            if (thread != null && thread != Thread.CurrentThread)
+            {
+                try { thread.Join(StopJoinMs); } catch { }
+            }
             Logger.Info("设备监控已停止");
         }
 
         public void Dispose()
         {
-            Stop();
+            Thread thread;
+            lock (lifecycle)
+            {
+                if (disposed) return;
+                disposed = true;
+                stopping = true;
+                thread = worker;
+                if (thread == null)
+                {
+                    wake.Dispose();
+                    return;
+                }
+                wake.Set();
+            }
+            if (thread != Thread.CurrentThread) thread.Join(StopJoinMs);
+        }
+
+        private static List<IBatteryProvider> BuildProviders()
+        {
+            List<IBatteryProvider> list = new List<IBatteryProvider>();
+            list.Add(new MchoseBatteryProvider());
+            list.Add(new AtkBatteryProvider());
+            return list;
+        }
+
+        private static bool MayHandle(List<IBatteryProvider> list, ushort vendorId, ushort productId)
+        {
+            foreach (IBatteryProvider provider in list)
+                if (provider.MayHandle(vendorId, productId)) return true;
+            return false;
         }
 
         private void Loop()
         {
-            while (!stopping)
+            try
             {
-                try
+                while (!stopping)
                 {
-                    PollOnce();
+                    try
+                    {
+                        PollOnce();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error("设备轮询异常：" + ex.GetType().Name + " " + ex.Message);
+                    }
+                    if (stopping) break;
+                    RaiseUpdated();
+                    wake.WaitOne(intervalMs);
                 }
-                catch (Exception ex)
+            }
+            finally
+            {
+                lock (lifecycle)
                 {
-                    Logger.Error("设备轮询异常：" + ex.GetType().Name + " " + ex.Message);
+                    if (worker == Thread.CurrentThread) worker = null;
+                    if (disposed) wake.Dispose();
                 }
-                if (stopping) break;
-                RaiseUpdated();
-                wake.WaitOne(intervalMs);
-                wake.Reset();
             }
         }
 
         private void PollOnce()
         {
-            List<HidCollectionInfo> collections = HidEnumerator.EnumeratePresent();
+            List<IBatteryProvider> providerList = providers;
+            List<HidCollectionInfo> collections = HidEnumerator.EnumeratePresent(
+                delegate(ushort vendorId, ushort productId) { return MayHandle(providerList, vendorId, productId); });
             Dictionary<string, BatteryReading> fresh = new Dictionary<string, BatteryReading>();
             Dictionary<string, BatteryReading> statusUpdates = new Dictionary<string, BatteryReading>();
             HashSet<string> seen = new HashSet<string>();
@@ -121,7 +184,7 @@ namespace PowerHUB.Core
 
             foreach (HidCollectionInfo collection in collections)
             {
-                IBatteryProvider provider = FindProvider(collection);
+                IBatteryProvider provider = FindProvider(providerList, collection);
                 if (provider == null) continue;
                 BatteryReading reading;
                 try
@@ -222,9 +285,9 @@ namespace PowerHUB.Core
             }
         }
 
-        private IBatteryProvider FindProvider(HidCollectionInfo collection)
+        private static IBatteryProvider FindProvider(List<IBatteryProvider> list, HidCollectionInfo collection)
         {
-            foreach (IBatteryProvider provider in providers)
+            foreach (IBatteryProvider provider in list)
             {
                 if (provider.CanHandle(collection)) return provider;
             }

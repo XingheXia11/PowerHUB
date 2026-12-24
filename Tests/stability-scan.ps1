@@ -1,4 +1,4 @@
-$out = "D:\Tools\PowerPlanTray\Tests\stability.log"
+$out = Join-Path $PSScriptRoot "stability.log"
 "start " + (Get-Date -Format "HH:mm:ss") | Out-File -Encoding utf8 $out
 for ($i = 0; $i -lt 20; $i++) {
     $p = Get-Process PowerHUB -ErrorAction SilentlyContinue

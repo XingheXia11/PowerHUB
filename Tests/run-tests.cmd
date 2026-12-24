@@ -19,8 +19,6 @@ set SOURCES=%SOURCES% %ROOT%\Devices\HidEnumerator.cs
 set SOURCES=%SOURCES% %ROOT%\Devices\BatteryProvider.cs
 set SOURCES=%SOURCES% %ROOT%\Devices\MchoseBatteryProvider.cs
 set SOURCES=%SOURCES% %ROOT%\Devices\AtkBatteryProvider.cs
-set SOURCES=%SOURCES% %ROOT%\Devices\StandardHidBatteryProvider.cs
-set SOURCES=%SOURCES% %ROOT%\Devices\HidBatteryCap.cs
 set SOURCES=%SOURCES% %ROOT%\Utils\Logger.cs
 set SOURCES=%SOURCES% %ROOT%\Utils\IniHelper.cs
 

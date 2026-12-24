@@ -1,4 +1,4 @@
-# Generate Assets/Icons/powerhub.ico (multi-size) in PowerHUB brand blue.
+﻿# Generate Assets/Icons/powerhub.ico (multi-size) in PowerHUB brand blue.
 Add-Type -AssemblyName System.Drawing
 
 function Add-RoundedRect([System.Drawing.Drawing2D.GraphicsPath]$path, [float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
@@ -30,15 +30,29 @@ function Add-Squircle([System.Drawing.Drawing2D.GraphicsPath]$path, [float]$x, [
     $path.AddPolygon($pts)
 }
 
+
+function Add-Bolt([System.Drawing.Drawing2D.GraphicsPath]$path, [float]$cx, [float]$cy, [float]$scale) {
+    $bx = @(13.2, 4.5, 10.8, 10.2, 19.5, 13.0)
+    $by = @(2.5, 13.5, 13.5, 21.5, 10.5, 10.5)
+    $pts = New-Object 'System.Drawing.PointF[]' 6
+    for ($i = 0; $i -lt 6; $i++) {
+        $pts[$i] = New-Object System.Drawing.PointF (([float]($cx + ($bx[$i] - 12.0) * $scale)), ([float]($cy + ($by[$i] - 12.0) * $scale)))
+    }
+    $path.AddPolygon($pts)
+}
+
 function Draw-IconBitmap([int]$size) {
-    $top = [System.Drawing.Color]::FromArgb(255, 94, 167, 255)
-    $mid = [System.Drawing.Color]::FromArgb(255, 52, 120, 229)
-    $bottom = [System.Drawing.Color]::FromArgb(255, 21, 82, 185)
-    $inner = [System.Drawing.Color]::FromArgb(255, 24, 104, 205)
+    $top = [System.Drawing.Color]::FromArgb(255, 110, 170, 255)
+    $mid = [System.Drawing.Color]::FromArgb(255, 52, 130, 255)
+    $bottom = [System.Drawing.Color]::FromArgb(255, 37, 104, 224)
+    $inner = [System.Drawing.Color]::FromArgb(255, 29, 87, 196)
     $bmp = New-Object System.Drawing.Bitmap $size, $size
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
     $s = $size / 256.0
+    $small = $size -le 28
 
     $tile = New-Object System.Drawing.Drawing2D.GraphicsPath
     Add-Squircle $tile (2 * $s) (2 * $s) (252 * $s) (252 * $s)
@@ -46,30 +60,78 @@ function Draw-IconBitmap([int]$size) {
     $grad = New-Object System.Drawing.Drawing2D.LinearGradientBrush $gradRect, $top, $bottom, 90.0
     $blend = New-Object System.Drawing.Drawing2D.ColorBlend 3
     $blend.Colors = [System.Drawing.Color[]]@($top, $mid, $bottom)
-    $blend.Positions = [float[]]@(0.0, 0.5, 1.0)
+    $blend.Positions = [float[]]@(0.0, 0.55, 1.0)
     $grad.InterpolationColors = $blend
     $g.FillPath($grad, $tile)
+    $grad.Dispose()
+
+    if (-not $small) {
+        $g.SetClip($tile)
+        $sheenRect = New-Object System.Drawing.RectangleF 0, 0, (256 * $s), (120 * $s)
+        $sheen = New-Object System.Drawing.Drawing2D.LinearGradientBrush $sheenRect, ([System.Drawing.Color]::FromArgb(34, 255, 255, 255)), ([System.Drawing.Color]::FromArgb(0, 255, 255, 255)), 90.0
+        $g.FillRectangle($sheen, $sheenRect)
+        $sheen.Dispose()
+        $shadeRect = New-Object System.Drawing.RectangleF 0, (160 * $s), (256 * $s), (96 * $s)
+        $shade = New-Object System.Drawing.Drawing2D.LinearGradientBrush $shadeRect, ([System.Drawing.Color]::FromArgb(0, 0, 0, 0)), ([System.Drawing.Color]::FromArgb(22, 0, 0, 0)), 90.0
+        $g.FillRectangle($shade, $shadeRect)
+        $shade.Dispose()
+        $g.ResetClip()
+        $rim = New-Object System.Drawing.Drawing2D.GraphicsPath
+        Add-Squircle $rim (6 * $s) (6 * $s) (244 * $s) (244 * $s)
+        $rimPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(38, 255, 255, 255)), (4.8 * $s)
+        $g.DrawPath($rimPen, $rim)
+        $rimPen.Dispose()
+        $rim.Dispose()
+    }
+    $tile.Dispose()
 
     $white = [System.Drawing.Brushes]::White
-    $body = New-Object System.Drawing.Drawing2D.GraphicsPath
-    Add-RoundedRect $body (44 * $s) (80 * $s) (132 * $s) (96 * $s) (24 * $s)
-    $g.FillPath($white, $body)
-    $cap = New-Object System.Drawing.Drawing2D.GraphicsPath
-    Add-RoundedRect $cap (186 * $s) (104 * $s) (26 * $s) (48 * $s) (12 * $s)
-    $g.FillPath($white, $cap)
-
-    $bxs = @(125, 83, 105, 97, 137, 115)
-    $bys = @(98, 142, 142, 160, 118, 118)
-    $pts = New-Object 'System.Drawing.PointF[]' 6
-    for ($i = 0; $i -lt 6; $i++) {
-        $pts[$i] = New-Object System.Drawing.PointF (($bxs[$i] * $s), ($bys[$i] * $s))
+    if ($small) {
+        $body = New-Object System.Drawing.Drawing2D.GraphicsPath
+        Add-RoundedRect $body (44 * $s) (86 * $s) (144 * $s) (84 * $s) (22 * $s)
+        $g.FillPath($white, $body)
+        $body.Dispose()
+        $cap = New-Object System.Drawing.Drawing2D.GraphicsPath
+        Add-RoundedRect $cap (198 * $s) (108 * $s) (24 * $s) (44 * $s) (9.6 * $s)
+        $g.FillPath($white, $cap)
+        $cap.Dispose()
+        $bolt = New-Object System.Drawing.Drawing2D.GraphicsPath
+        Add-Bolt $bolt (118 * $s) (128 * $s) (3.44 * $s)
+        $boltFill = New-Object System.Drawing.SolidBrush $inner
+        $g.FillPath($boltFill, $bolt)
+        $boltFill.Dispose()
+        $rounder = New-Object System.Drawing.Pen $inner, (11.2 * $s)
+        $rounder.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+        $g.DrawPath($rounder, $bolt)
+        $rounder.Dispose()
+        $bolt.Dispose()
+    } else {
+        $body = New-Object System.Drawing.Drawing2D.GraphicsPath
+        Add-RoundedRect $body (46 * $s) (82 * $s) (134 * $s) (92 * $s) (28 * $s)
+        $glass = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(40, 255, 255, 255))
+        $g.FillPath($glass, $body)
+        $glass.Dispose()
+        $bodyPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::White), (16 * $s)
+        $bodyPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $bodyPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $bodyPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+        $g.DrawPath($bodyPen, $body)
+        $bodyPen.Dispose()
+        $body.Dispose()
+        $cap = New-Object System.Drawing.Drawing2D.GraphicsPath
+        Add-RoundedRect $cap (198 * $s) (107.2 * $s) (20.8 * $s) (41.6 * $s) (10.4 * $s)
+        $g.FillPath($white, $cap)
+        $cap.Dispose()
+        $bolt = New-Object System.Drawing.Drawing2D.GraphicsPath
+        Add-Bolt $bolt (113 * $s) (128 * $s) (2.64 * $s)
+        $boltPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::White), (16 * $s)
+        $boltPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $boltPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $boltPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+        $g.DrawPath($boltPen, $bolt)
+        $boltPen.Dispose()
+        $bolt.Dispose()
     }
-    $boltFill = New-Object System.Drawing.SolidBrush $inner
-    $g.FillPolygon($boltFill, $pts)
-    $rounder = New-Object System.Drawing.Pen $inner, (8.8 * $s)
-    $rounder.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-    $g.DrawPolygon($rounder, $pts)
-
     $g.Dispose()
     return $bmp
 }

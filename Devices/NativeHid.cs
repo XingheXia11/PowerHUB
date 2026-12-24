@@ -110,15 +110,6 @@ namespace PowerHUB.Devices
         [DllImport("hid.dll")]
         internal static extern int HidP_GetCaps(IntPtr PreparsedData, ref HIDP_CAPS Capabilities);
 
-        [DllImport("hid.dll")]
-        internal static extern int HidP_GetValueCaps(HidPReportType ReportType, IntPtr ValueCaps, ref ushort ValueCapsLength, IntPtr PreparsedData);
-
-        [DllImport("hid.dll")]
-        internal static extern int HidP_GetSpecificValueCaps(HidPReportType ReportType, ushort UsagePage, ushort LinkCollection, ushort Usage, IntPtr ValueCaps, ref ushort ValueCapsLength, IntPtr PreparsedData);
-
-        [DllImport("hid.dll")]
-        internal static extern int HidP_GetUsageValue(HidPReportType ReportType, ushort UsagePage, ushort LinkCollection, ushort Usage, out uint UsageValue, IntPtr PreparsedData, byte[] ReportBuffer, int ReportBufferLength);
-
         [DllImport("hid.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         internal static extern bool HidD_GetProductString(IntPtr HidDeviceObject, StringBuilder Buffer, int BufferLength);
 
@@ -156,10 +147,4 @@ namespace PowerHUB.Devices
         internal static extern bool CancelIoEx(IntPtr hFile, IntPtr lpOverlapped);
     }
 
-    internal enum HidPReportType
-    {
-        Input = 0,
-        Output = 1,
-        Feature = 2
-    }
 }

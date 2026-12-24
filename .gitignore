@@ -4,6 +4,8 @@
 
 # 测试 / 预览产物
 Tests/*.png
+Tests/*.png.layout.txt
+Tests/*.png.txt
 Tests/PowerHUB.ini
 
 # 运行时生成的用户配置与测量日志

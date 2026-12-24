@@ -96,6 +96,5 @@ namespace PowerHUB.Core
         public ushort FeatureReportLength;
         public string ProductName = "";
         public string InterfaceNumber = "";
-        public bool HasBatteryStrength;
     }
 }

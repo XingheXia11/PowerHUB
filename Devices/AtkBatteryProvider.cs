@@ -5,14 +5,26 @@ namespace PowerHUB.Devices
 {
     internal sealed class AtkBatteryProvider : IBatteryProvider
     {
+        private const ushort AtkVendorId = 0x373B;
+
         public string Name { get { return "ATK"; } }
+
+        public bool MayHandle(ushort vendorId, ushort productId)
+        {
+            return IsAtkDongle(vendorId, productId);
+        }
 
         public bool CanHandle(HidCollectionInfo collection)
         {
-            if (collection == null || collection.VendorId != 0x373B) return false;
-            if (collection.ProductId != 0x1262 && collection.ProductId != 0x12D4 && collection.ProductId != 0x12D6) return false;
+            if (collection == null || !IsAtkDongle(collection.VendorId, collection.ProductId)) return false;
             return collection.UsagePage == 0xFF90 && collection.Usage == 0x0001 &&
                    collection.InputReportLength == 64 && collection.OutputReportLength == 64;
+        }
+
+        private static bool IsAtkDongle(ushort vendorId, ushort productId)
+        {
+            return vendorId == AtkVendorId &&
+                   (productId == 0x1262 || productId == 0x12D4 || productId == 0x12D6);
         }
 
         public BatteryReading Query(HidCollectionInfo collection)

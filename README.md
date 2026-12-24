@@ -21,19 +21,19 @@
 
 ## ✨ 特性
 
-- **悬浮快速菜单**：右键托盘图标弹出控制中心风格面板，顶部卡片显示品牌与当前档位；电源模式以磁贴平铺、一键切换，当前档整块按档位色（绿/蓝/红）渐变高亮；再次右键或点击面板外收起
+- **悬浮快速菜单**：右键托盘图标弹出控制中心风格面板，顶部显示应用与当前模式；电源计划使用轻量档位色标记，当前项以主色容器和对勾突出；设备以连续分组列表展示状态、电量与连接方式，低电量行使用错误语义容器，电量进度使用统一线性图表；再次右键、点击面板外或按 Esc 收起。面板高度不超过所在屏幕工作区：设备或计划很多时先压缩设备列表（至少留一行）、再压缩电源模式列表（至少留一排），被压缩的列表在面板内滚动，右侧细滑块可拖动，也支持滚轮与 ↑/↓/PgUp/PgDn
 - **电量条缓动**：电量变化时进度条平滑过渡到新位置（约 0.3 秒），百分比数字立即更新；面板重建时不播放动画
-- **低电量提醒**：设备电量跌破阈值（默认 20%）且未在充电时托盘弹一次气泡提醒；同一设备回升或开始充电后复位，不会重复打扰
-- **外设电量**：面板里直接显示迈从（MCHOSE）鼠标与 ATK N9 V2 系列耳机的电量、充电状态与连接方式（2.4 GHz / USB 线缆），休眠时保留上次读数；直接读 2.4G 接收器的 HID 报告，不需要装厂商软件，可与 ATK HUB / M HUB 同时运行
-- **设置页**：底部工具条齿轮进入，主题 / 电量监控 / 低电量提醒与阈值 / 刷新间隔 / 保留上次读数 / 显示已断开设备 / 标准 HID 电量都能直接改，改完立即生效并写入 INI；左下「返回」回到主界面
-- **内联自启动开关**：面板内直接提供「开机自动启动」开关，无需进入二级页面；切换后回读注册表实际状态，失败会提示
-- **主题**：默认跟随 Windows 深浅色模式；面板右上角胶囊可手动在 跟随系统 / 浅色 / 深色 之间轮换；浅灰/石墨两套自绘配色
-- **模块化架构**：AppConfig / DeviceManager / BatteryProvider / HidEnumerator / ThemeManager 分层，UI 不直接触碰 HID，新增设备只需补一个 Provider
+- **低电量提醒**：设备电量跌破阈值（默认 20%）且未在充电时托盘弹一次气泡提醒，同一阈值内设备列表行、数字与电量条使用错误语义色；同一设备回升或开始充电后复位，不会重复打扰
+- **外设电量**：面板里直接显示迈从（MCHOSE）鼠标与 ATK N9 V2 系列耳机的电量、充电状态与连接方式（2.4 GHz / USB 线缆），说明文字前带对应的小图标（充电闪电、Wi-Fi、蓝牙、USB 插头、休眠月亮、拔出等），休眠时保留上次读数；直接读 2.4G 接收器的 HID 报告，不需要装厂商软件，可与 ATK HUB / M HUB 同时运行
+- **设置页**：底部工具条齿轮进入，支持在简体中文和 English 间切换；主题 / 电量监控 / 刷新间隔 / 保留上次读数 / 显示已断开设备 / 低电量提醒与阈值都能直接改，改完立即生效并写入 INI；设置项按「外观 / 设备电量」分区，同一分区合并为带细分隔线的分组卡片；蓝色保持品牌主色，设备与设置类别图标使用克制的青、绿、紫、橙辅助色，低电量阈值使用错误语义色；主题控件支持键盘方向键，开关和按钮支持 Enter / Space，所有可操作项提供焦点提示；电量监控关闭时其余电量设置置灰不可调，低电量提醒关闭时阈值置灰；阈值与刷新间隔的 − / + 支持按住连发；面板高度变化时保持底边不动并始终留在屏幕内；左下「返回」或 Esc 回到主界面
+- **内联自启动开关**：面板内直接提供「开机自启动」开关，无需进入二级页面；切换后回读注册表实际状态，失败会提示
+- **主题**：默认跟随 Windows 深浅色模式；面板右上角胶囊以居中文本显示当前主题，可手动在 跟随系统 / 浅色 / 深色 之间轮换。采用 Material 3 天蓝主色、青/绿/紫/橙辅助色与错误色语义角色，配对浅深主题和 4/8/12/16px 间距标尺；交互状态含悬停、禁用和键盘焦点，并保留低电量动画图表。
+- **模块化架构**：AppConfig / DeviceManager / BatteryProvider / HidEnumerator / ThemeManager 分层，UI 不直接触碰 HID，新增设备只需补一个 Provider；界面层单独拆到 `UI/` 目录：`UiKit` 负责 DPI 度量、Microsoft YaHei UI 字体层级、间距 token、颜色角色与通用绘制，`IconPainter` 用同一张 24×24 网格、同一线宽与圆头端点重绘全部界面图标（设备 / 连接状态 / 设置项 / 主题 / 底栏），`AppIcons` 负责应用/托盘图标，`TrayPopupForm` 负责面板布局与交互，`PopupControls` 放自绘控件
 - **双击直达**：双击托盘图标打开 Windows 电源选项
-- **克制的视觉层级**：浅灰画布、白色圆角卡片、清晰字体、细描边与柔和阴影；绿/蓝/红分别表示轻度、均衡与性能档
+- **克制的视觉层级**：Material 3 色彩角色、连续设备列表、统一图标容器和清晰的标题/说明/数值层级；状态色只用于有意义的设备状态和告警
 - **颜色状态化**：图标随激活计划自动变色，不用点开就知道电脑在什么模式
 - **智能排序**：菜单按"性能从弱到强"排列，关键词规则可自定义
-- **双向同步**：系统里改名、切换、增删计划，几秒内自动跟上
+- **双向同步**：系统里改名、切换、增删计划，几秒内自动跟上；面板打开期间也照常轮询，外部切换了计划会原地刷新磁贴与顶部当前模式（不重建面板、不打断滚动位置）
 - **轻量常驻**：单进程、无第三方 UI 框架、无后台服务；菜单按需打开，关闭后继续驻留托盘；不含专门的内存清理循环，占用由 .NET Framework / WinForms / Windows 内存管理共同决定
 - **绿色便携**：单文件 exe，仅依赖 Windows 自带运行库，Win10 / Win11 开箱即用
 - **贴细节**：原生圆角+投影（Win11）、资源管理器重启图标自动恢复、防重复启动、菜单度量与托盘图标都按真实 DPI 出图（16~20px 走简化画法，小尺寸不糊）、欢迎气泡仅首次运行弹一次
@@ -76,11 +76,10 @@ exe 同目录的 `PowerHUB.ini`（首次运行会从旧版 `PowerPlanTray.ini` �
 [General]
 StartWithWindows=1
 Theme=System
-Language=zh-CN
+Language=zh
 DebugLog=0
 
 [Power]
-EnablePowerPlan=1
 RefreshIntervalMs=3000
 WeakWords=电影,办公,节能,省电,低热,低耗,低功耗
 MidWords=AI,平衡
@@ -91,7 +90,6 @@ Enabled=1
 RefreshInterval=20
 ShowDisconnected=1
 KeepLastReading=1
-StandardHidBattery=0
 LowBatteryAlert=1
 LowBatteryThreshold=20
 
@@ -100,7 +98,7 @@ ShowDeviceBattery=1
 ShowPowerPlan=1
 ```
 
-计划名称命中哪组关键词，就归入哪一档（决定菜单顺序与图标颜色）；`Theme=System/Light/Dark` 控制面板配色；日志在 `%LocalAppData%\PowerHUB\PowerHUB.log`，把 `DebugLog` 设为 `1` 可记录每次 HID 查询。`StandardHidBattery=1` 会额外识别在 HID 描述符里显式声明标准 Battery Strength（Usage Page `0x06` / Usage `0x20`）的设备，默认关闭：只被动读取输入报告，不发送任何报告。`LowBatteryAlert` / `LowBatteryThreshold`（5~50）控制低电量气泡提醒。
+计划名称命中哪组关键词，就归入哪一档（决定菜单顺序与图标颜色）；`Theme=System/Light/Dark` 控制面板配色，`Language=zh/en` 控制界面语言；日志在 `%LocalAppData%\PowerHUB\PowerHUB.log`，把 `DebugLog` 设为 `1` 可记录每次 HID 查询。`LowBatteryAlert` / `LowBatteryThreshold`（5~50）控制低电量气泡提醒，阈值同时决定设备卡片的低电量状态色。
 
 运行 `PowerHUB.exe /export-icons` 可重新导出三档 256px 图标到 `assets/`（README 配图）。
 
@@ -112,12 +110,11 @@ ShowPowerPlan=1
 | --- | --- | --- |
 | 迈从 MCHOSE 鼠标 | 接收器 VID `5253`（如 A7 Pro，PID `1020`） | 厂商集合 `FF01:0001`，feature report `0x12`/`0x11`，负载取反；读电量与充电位，走线时显示「USB 线缆」 |
 | ATK N9 V2 系列耳机 | `373B:1262` / `12D4` / `12D6` | 厂商集合 `FF90:0001`，写 `55 65 01`，回包 `55 65 LL SS`（电池/充电/满电） |
-| 标准 HID 电量设备（实验，默认关闭） | 描述符里声明 Battery Strength（`0x06`/`0x20`） | 只读输入报告 + `HidP_GetUsageValue`，不发送任何报告 |
 
 - 后台线程轮询（默认 20 秒），UI 不阻塞；鼠标休眠、耳机关机、断开、接收器拔出分别显示为「已休眠 / 设备已关机 / 设备已断开 / 接收器已拔出」，并保留最后一次有效电量
 - 设备身份按 HID 接口 Instance ID 区分，同型号两只接收器会显示成两行，重名自动加 `#2`
 - 托盘提示同步显示，例如：`电源计划：AI模式 · 鼠标 98% · 耳机 30%`
-- 只识别上表协议；其他品牌/型号的接收器不会被探测，也不会打扰（开启 `StandardHidBattery` 后也只读标准电量字段，不发指令）
+- 只识别上表协议；其他品牌/型号的接收器不会被查询
 - 与厂商软件共存已实测（ATK HUB 服务运行时仍可读取）
 
 ## 🔭 暂未支持（有意为之）
@@ -155,7 +152,7 @@ Win11 默认把新图标收进任务栏右下角的 ^ 溢出区。想常驻显�
 
 ```
 PowerHUB/                     （仓库与本地目录同名）
-├── PowerHUB.cs                主程序：托盘、菜单、电源计划切换与 UI
+├── PowerHUB.cs                主程序入口与托盘逻辑：电源计划切换、自启动、配置、预览入口
 ├── Core/
 │   ├── AppModels.cs           电源计划 / 设备 / 电量数据模型
 │   ├── AppConfig.cs           新版 INI + 旧版兼容迁移
@@ -165,12 +162,16 @@ PowerHUB/                     （仓库与本地目录同名）
 │   ├── NativeHid.cs           Win32 HID / SetupAPI P/Invoke
 │   ├── HidDevice.cs           SafeHandle + Overlapped 读写
 │   ├── HidEnumerator.cs       HID 集合枚举与身份识别
-│   ├── HidBatteryCap.cs       HIDP_VALUE_CAPS 偏移读取与标准电量字段定位
 │   ├── BatteryProvider.cs     Provider 接口
 │   ├── MchoseBatteryProvider.cs
-│   ├── AtkBatteryProvider.cs
-│   └── StandardHidBatteryProvider.cs   标准 Battery Strength（默认关闭）
-├── UI/ThemeManager.cs         深浅色主题与调色板
+│   └── AtkBatteryProvider.cs
+├── UI/
+│   ├── ThemeManager.cs        深浅色主题与调色板
+│   ├── UiKit.cs               DPI 度量、字体、调色与通用绘制（卡片 / 开关 / 排版）
+│   ├── IconPainter.cs         统一线性图标：24 网格、圆头描边（设备 / 状态 / 设置 / 底栏）
+│   ├── AppIcons.cs            应用与托盘图标绘制、/export-icons 导出
+│   ├── TrayPopupForm.cs       悬浮面板：主界面 / 设置页布局与交互
+│   └── PopupControls.cs       自绘控件：模式磁贴、设备卡片、设置行、滚动视口等
 ├── Utils/                     Logger / IniHelper
 ├── Tests/                     硬件冒烟测试、UI 预览、图标生成、HID 描述符探针
 ├── build.bat                  一键编译（输出 PowerHUB.exe）
@@ -187,7 +188,7 @@ PowerHUB/                     （仓库与本地目录同名）
 
 ## 卸载
 
-右键托盘图标 → 快速菜单「退出」；勾选过"开机自动启动"先关闭；删除文件夹即可。
+右键托盘图标 → 快速菜单「退出」；勾选过"开机自启动"先关闭；删除文件夹即可。
 
 ## License
 

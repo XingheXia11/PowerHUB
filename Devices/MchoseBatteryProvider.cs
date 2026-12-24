@@ -6,11 +6,18 @@ namespace PowerHUB.Devices
 {
     internal sealed class MchoseBatteryProvider : IBatteryProvider
     {
+        private const ushort MchoseVendorId = 0x5253;
+
         public string Name { get { return "MCHOSE"; } }
+
+        public bool MayHandle(ushort vendorId, ushort productId)
+        {
+            return vendorId == MchoseVendorId;
+        }
 
         public bool CanHandle(HidCollectionInfo collection)
         {
-            return collection != null && collection.VendorId == 0x5253 &&
+            return collection != null && collection.VendorId == MchoseVendorId &&
                    collection.UsagePage == 0xFF01 && collection.Usage == 0x0001 &&
                    collection.FeatureReportLength >= 65;
         }

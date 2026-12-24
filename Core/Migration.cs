@@ -9,7 +9,8 @@ namespace PowerHUB.Core
     internal static class Migration
     {
         // 旧版 PowerPlanTray.exe 与 PowerHUB.exe 同目录时不允许同时常驻。
-        // 先尝试优雅关闭，2 秒后仍存活才强杀；只处理同目录实例，避免误伤其它安装位置。
+        // 先尝试优雅关闭；旧版是没有主窗口的托盘程序，CloseMainWindow 通常直接返回 false，随即结束进程
+        // （万一返回 true 则最多等 2 秒）。只处理同目录实例，避免误伤其它安装位置。
         public static void HandleLegacyProcess()
         {
             try

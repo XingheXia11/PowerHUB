@@ -37,7 +37,7 @@ namespace PowerHUB
             string[] args = Environment.GetCommandLineArgs();
             if (args.Length > 1 && string.Equals(args[1], "/export-icons", StringComparison.OrdinalIgnoreCase))
             {
-                TrayContext.ExportIcons(Application.StartupPath);
+                AppIcons.ExportIcons(Application.StartupPath);
                 return;
             }
 
@@ -53,15 +53,17 @@ namespace PowerHUB
             }
 #endif
 
-            AppConfig config = AppConfig.Load();
-            Logger.DebugEnabled = config.DebugLog;
-            ThemeManager.Apply(config.Theme);
-            Migration.HandleLegacyProcess();
-
+            // 先抢单实例互斥：第二个实例不再加载配置、不做迁移，直接退出
             bool createdNew;
             using (System.Threading.Mutex mutex = new System.Threading.Mutex(true, @"Local\PowerHUB.SingleInstance", out createdNew))
             {
                 if (!createdNew) return; // 已有实例在运行
+                AppConfig config = AppConfig.Load();
+                UiText.SetLanguage(config.Language);
+                Logger.DebugEnabled = config.DebugLog;
+                ThemeManager.Apply(config.Theme);
+                Migration.HandleLegacyProcess();
+
                 Application.EnableVisualStyles();
                 try
                 {
@@ -70,14 +72,15 @@ namespace PowerHUB
                 catch (Exception ex)
                 {
                     Logger.Error("主循环异常：" + ex.GetType().Name + " " + ex.Message);
-                    MessageBox.Show("PowerHUB 发生错误，即将退出。\n\n" + ex.GetType().Name + ": " + ex.Message,
+                    MessageBox.Show(UiText.T("PowerHUB 发生错误，即将退出。\n\n", "PowerHUB encountered an error and will exit.\n\n") +
+                        ex.GetType().Name + ": " + ex.Message,
                         "PowerHUB", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
         }
     }
 
-    internal sealed class TrayContext : ApplicationContext
+    internal sealed partial class TrayContext : ApplicationContext
     {
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "PowerHUB";
@@ -91,20 +94,24 @@ namespace PowerHUB
         private readonly OwnerForm ownerForm;
         private readonly IntPtr ownerHandle;
         private readonly NotifyIcon tray;
-        private readonly Timer refreshTimer;
+        private readonly Timer refreshTimer; // 定期检查电源计划是否有外部变化
+        private readonly Icon[] iconCache = new Icon[3]; // 托盘图标按档位缓存，同档位内不重复出图
         private TrayPopupForm popupForm;
-        private Icon currentIcon;
         private readonly AppConfig cfg;
-        private string lastSignature = "";
         private string popupSignature = "";
         private bool popupAutoRun;
         private int switching;
         private bool menuOpen;
+        private int refreshInProgress;
         private List<PlanInfo> lastPlans = new List<PlanInfo>();
         private DeviceManager deviceManager;
         private List<BatteryReading> batteryReadings = new List<BatteryReading>();
         private uint lastPlanError;      // 最近一次 GetPlans 遇到的真实 API 错误码（0 = 无）
         private uint reportedPlanError;  // 已提示过的错误码，避免重复弹窗
+#if POWERHUB_PREVIEW
+        private List<PlanInfo> previewPlans; // 预览用：plans:N 时替代真实电源计划（只在内存里，不调用也不修改系统计划）
+        internal int PreviewMaxPopupHeight;  // 预览用：maxh:NNN 时模拟较小的屏幕工作区高度
+#endif
 
         [DllImport("powrprof.dll")]
         private static extern uint PowerEnumerate(IntPtr RootPowerKey, IntPtr SchemeGuid, IntPtr SubGroupOfPowerSettingsGuid, uint AccessFlags, uint Index, byte[] Buffer, ref uint BufferSize);
@@ -121,9 +128,6 @@ namespace PowerHUB
         [DllImport("powrprof.dll")]
         private static extern uint PowerReadFriendlyName(IntPtr RootPowerKey, ref Guid SchemeGuid, IntPtr SubGroupOfPowerSettings, IntPtr PowerSettingGuid, byte[] Buffer, ref uint BufferSize);
 
-        [DllImport("user32.dll")]
-        private static extern bool DestroyIcon(IntPtr hIcon);
-
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern uint RegisterWindowMessage(string message);
 
@@ -139,44 +143,51 @@ namespace PowerHUB
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
+#if POWERHUB_PREVIEW
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+#endif
+
         public TrayContext(AppConfig config)
         {
             // 隐藏窗体：接收 TaskbarCreated 广播，资源管理器重启后自动补回托盘图标。
             cfg = config;
+            UiText.SetLanguage(cfg.Language);
             ownerForm = new OwnerForm(OnTaskbarCreated);
             ownerHandle = ownerForm.Handle;
 
             List<PlanInfo> plans = GetPlans();
-            lastSignature = Signature(plans);
             // 不使用系统默认 ContextMenuStrip；使用自绘悬浮菜单。
-            tray = new NotifyIcon
-            {
-                Text = ComposeTooltip(plans),
-                Visible = true
-            };
-            ApplyIconForActive(plans);
+            tray = new NotifyIcon { Text = ComposeTooltip(plans) };
             tray.MouseClick += OnTrayClick;
             tray.MouseDoubleClick += OnTrayDoubleClick;
+            ApplyIconForActive(plans);
+            tray.Visible = true; // 图标与事件都就绪后再显示，启动瞬间不会出现空图标
             ReportPlanError();
 
             // 定期检查电源计划是否有外部变化（比如在控制面板里改了）
             refreshTimer = new Timer { Interval = cfg.PowerRefreshMs };
-            refreshTimer.Tick += delegate { RefreshIfChanged(); };
+            refreshTimer.Tick += delegate { RefreshIfChangedAsync(); };
             refreshTimer.Start();
 
+            // 预览构建只用于截图，不得改写用户的开机自启动项（它会把 Run 键指向预览 exe）
+#if !POWERHUB_PREVIEW
             FixAutoRunPath();
             MigrateLegacyAutoRun();
+#endif
             StartDeviceMonitor();
             ThemeManager.Changed += OnThemeChanged;
 
-            // 启动时预热弹出菜单的静态资源（Poppins 字体注册与 Font 对象），避免首次打开菜单才加载
+            // 启动时预热弹出菜单的字体和绘图资源，避免首次打开菜单才加载
             System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(TrayPopupForm).TypeHandle);
 
             // 欢迎气球仅首次运行弹一次（注册表标记），之后启动保持安静
             if (ShouldShowWelcome())
             {
-                tray.BalloonTipTitle = "PowerHUB 已在托盘运行";
-                tray.BalloonTipText = "右键点击托盘图标打开快速菜单；双击打开 Windows 电源选项。";
+                tray.BalloonTipTitle = UiText.T("PowerHUB 已在托盘运行", "PowerHUB is running in the system tray");
+                tray.BalloonTipText = UiText.T(
+                    "右键点击托盘图标打开快速菜单；双击打开 Windows 电源选项。",
+                    "Right-click the tray icon for controls; double-click to open Windows Power Options.");
                 tray.ShowBalloonTip(3000);
             }
         }
@@ -204,7 +215,7 @@ namespace PowerHUB
                 }
 
                 // 后台切换进行中：电源 API 会系统级阻塞，改用缓存列表保证菜单秒开
-                List<PlanInfo> plans = switching == 1 ? lastPlans : GetPlans();
+                List<PlanInfo> plans = switching == 1 ? lastPlans : RefreshPlans();
                 if (popupForm == null || popupForm.IsDisposed)
                 {
                     popupForm = new TrayPopupForm(this, plans, SafeIsAutoRun(), batteryReadings);
@@ -220,7 +231,8 @@ namespace PowerHUB
                 }
                 else
                 {
-                    SyncPopup(plans, false); // 签名没变就跳过全量重建
+                    SyncPopup(plans, false); // 签名没变就只原地同步激活项，跳过全量重建
+                    popupForm.ResetScroll(); // 重新打开从顶部看起
                 }
 
                 PositionPopup(popupForm);
@@ -232,7 +244,7 @@ namespace PowerHUB
             }
             catch (Exception ex)
             {
-                tray.BalloonTipTitle = "无法打开快速菜单";
+                tray.BalloonTipTitle = UiText.T("无法打开快速菜单", "Couldn't open the quick menu");
                 tray.BalloonTipText = ex.Message;
                 tray.ShowBalloonTip(2500);
             }
@@ -241,9 +253,9 @@ namespace PowerHUB
         private static void PositionPopup(Form form)
         {
             Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
-            int x = Cursor.Position.X - form.Width + S(18);
-            int y = Cursor.Position.Y - form.Height - S(8);
-            if (y < area.Top) y = Cursor.Position.Y + S(8);
+            int x = Cursor.Position.X - form.Width + UiKit.S(18);
+            int y = Cursor.Position.Y - form.Height - UiKit.S(8);
+            if (y < area.Top) y = Cursor.Position.Y + UiKit.S(8);
             if (x < area.Left) x = area.Left;
             if (x + form.Width > area.Right) x = area.Right - form.Width;
             if (y < area.Top) y = area.Top;
@@ -314,7 +326,8 @@ namespace PowerHUB
             catch { }
         }
 
-        // 欢迎气球只弹一次：HKCU\Software\PowerPlanTray\WelcomeShown 存在即不再弹；删该值可恢复
+        // 欢迎气球只弹一次：HKCU\Software\PowerHUB\WelcomeShown 存在即不再弹；删该值可恢复。
+        // 旧版在 HKCU\Software\PowerPlanTray 下留有同名标记时视为已弹过，并补写到新键。
         private static bool ShouldShowWelcome()
         {
             try
@@ -342,7 +355,7 @@ namespace PowerHUB
         private void ActivatePlan(Guid guid)
         {
             if (System.Threading.Interlocked.CompareExchange(ref switching, 1, 0) != 0) return; // 前一次切换未完成，忽略连点
-            try { tray.Text = "电源计划：正在切换…"; } catch { }
+            try { tray.Text = UiText.T("电源计划：正在切换…", "Power plan: switching…"); } catch { }
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 Guid g = guid;
@@ -357,16 +370,13 @@ namespace PowerHUB
             System.Threading.Interlocked.Exchange(ref switching, 0);
             if (err != 0)
             {
-                tray.BalloonTipTitle = "切换失败";
-                tray.BalloonTipText = "PowerSetActiveScheme 返回错误码 " + err;
+                tray.Text = ComposeTooltip(lastPlans); // 恢复被“正在切换…”占用的提示
+                tray.BalloonTipTitle = UiText.T("切换失败", "Switch failed");
+                tray.BalloonTipText = UiText.T("PowerSetActiveScheme 返回错误码 ", "PowerSetActiveScheme returned error ") + err;
                 tray.ShowBalloonTip(2500);
                 return;
             }
-            List<PlanInfo> plans = GetPlans();
-            ReportPlanError();
-            lastSignature = Signature(plans);
-            ApplyIconForActive(plans);
-            tray.Text = ComposeTooltip(plans);
+            List<PlanInfo> plans = RefreshPlans();
             if (popupForm != null && !popupForm.IsDisposed && popupForm.Visible)
                 SyncPopup(plans, false);
         }
@@ -383,6 +393,8 @@ namespace PowerHUB
                 popupSignature = sig;
                 popupAutoRun = autoRun;
             }
+            else
+                popupForm.SyncActivePlan(plans); // 计划集合没变：激活项有变就原地改磁贴与标题
         }
 
         private void ForceRefresh()
@@ -391,37 +403,97 @@ namespace PowerHUB
             if (deviceManager != null) deviceManager.RequestRefresh();
             try
             {
-                List<PlanInfo> plans = GetPlans();
-                ReportPlanError();
-                lastSignature = Signature(plans);
-                ApplyIconForActive(plans);
-                tray.Text = ComposeTooltip(plans);
-                SyncPopup(plans, true);
+                SyncPopup(RefreshPlans(), true);
             }
             catch (Exception ex)
             {
-                tray.BalloonTipTitle = "刷新失败";
+                tray.BalloonTipTitle = UiText.T("刷新失败", "Refresh failed");
                 tray.BalloonTipText = ex.Message;
                 tray.ShowBalloonTip(2000);
             }
         }
 
+        // 面板打开期间照常轮询：在控制面板、用快捷键或别的工具切换了计划，几秒内就会同步到磁贴与标题。
+        // 只有计划集合变了才重建控件，单纯换了激活项走原地刷新
         private void RefreshIfChanged()
         {
             try
             {
-                if (menuOpen || switching == 1) return; // 切换中轮询会被电源 API 阻塞，跳过本轮
-                List<PlanInfo> plans = GetPlans();
-                ReportPlanError();
-                string sig = Signature(plans);
-                if (sig == lastSignature) return;
-                lastSignature = sig;
-                ApplyIconForActive(plans);
-                tray.Text = ComposeTooltip(plans);
-                if (popupForm != null && !popupForm.IsDisposed && popupForm.Visible)
-                    SyncPopup(plans, false);
+                if (switching == 1) return; // 切换中轮询会被电源 API 阻塞，跳过本轮
+                List<PlanInfo> plans = RefreshPlans();
+                if (menuOpen) SyncPopup(plans, false);
             }
             catch { }
+        }
+
+        // 电源计划枚举放在后台线程，定时刷新不会冻结托盘或打开中的面板。
+        // 只把已完成的数据切回 UI 线程，避免工作线程碰 WinForms/托盘控件。
+        private void RefreshIfChangedAsync()
+        {
+            if (switching == 1) return;
+            if (System.Threading.Interlocked.CompareExchange(ref refreshInProgress, 1, 0) != 0) return;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+#if POWERHUB_PREVIEW
+                    if (previewPlans != null)
+                    {
+                        ownerForm.BeginInvoke(new Action(delegate
+                        {
+                            System.Threading.Interlocked.Exchange(ref refreshInProgress, 0);
+                            RefreshIfChanged();
+                        }));
+                        return;
+                    }
+#endif
+                    List<PlanInfo> plans = GetPlans();
+                    try { ownerForm.BeginInvoke(new Action<List<PlanInfo>>(FinishAsyncRefresh), plans); }
+                    catch { System.Threading.Interlocked.Exchange(ref refreshInProgress, 0); }
+                }
+                catch
+                {
+                    System.Threading.Interlocked.Exchange(ref refreshInProgress, 0);
+                }
+            });
+        }
+
+        private void FinishAsyncRefresh(List<PlanInfo> plans)
+        {
+            System.Threading.Interlocked.Exchange(ref refreshInProgress, 0);
+            try
+            {
+                if (switching == 1) return;
+                ReportPlanError();
+                ApplyIconForActive(plans);
+                string text = ComposeTooltip(plans);
+                if (text != tray.Text) tray.Text = text;
+                if (menuOpen) SyncPopup(plans, false);
+            }
+            catch { }
+        }
+
+        // 读取电源计划并同步托盘图标与提示，返回最新列表。
+        // 图标按档位缓存、提示内容不变时不写，状态没变就不会去打扰托盘
+        private List<PlanInfo> RefreshPlans()
+        {
+#if POWERHUB_PREVIEW
+            // 预览用：模拟外部切换（只改内存里的预览计划，不碰系统的电源计划）
+            if (previewPlans != null)
+            {
+                List<PlanInfo> preview = GetPlans();
+                ApplyIconForActive(preview);
+                string previewTip = ComposeTooltip(preview);
+                if (previewTip != tray.Text) tray.Text = previewTip;
+                return preview;
+            }
+#endif
+            List<PlanInfo> plans = GetPlans();
+            ReportPlanError();
+            ApplyIconForActive(plans);
+            string text = ComposeTooltip(plans);
+            if (text != tray.Text) tray.Text = text;
+            return plans;
         }
 
         // 电源 API 真正报错时给出一次适度提示（同一错误码只弹一次）
@@ -431,8 +503,10 @@ namespace PowerHUB
             reportedPlanError = lastPlanError;
             try
             {
-                tray.BalloonTipTitle = "读取电源计划出错";
-                tray.BalloonTipText = "PowerEnumerate 返回错误码 " + lastPlanError + "，计划列表可能不完整。";
+                tray.BalloonTipTitle = UiText.T("读取电源计划出错", "Couldn't read power plans");
+                tray.BalloonTipText = UiText.T(
+                    "PowerEnumerate 返回错误码 " + lastPlanError + "，计划列表可能不完整。",
+                    "PowerEnumerate returned error " + lastPlanError + "; the plan list may be incomplete.");
                 tray.ShowBalloonTip(3000);
             }
             catch { }
@@ -467,9 +541,19 @@ namespace PowerHUB
         {
             cfg.Theme = mode;
             SaveConfig();
+            bool wasDark = ThemeManager.IsDark;
             ThemeManager.Apply(mode);
-            ApplyThemeChanges();
+            // 明暗变化会经 Changed 排队一次面板重建；没变时（如“跟随系统”→“浅色”而系统正是浅色）不会触发，需手动刷新胶囊文字
+            if (wasDark == ThemeManager.IsDark) ApplyThemeChanges();
             Logger.Info("主题已切换为 " + mode);
+        }
+
+        internal void SetLanguage(string language)
+        {
+            cfg.Language = string.Equals(language, "en", StringComparison.OrdinalIgnoreCase) ? "en" : "zh";
+            UiText.SetLanguage(cfg.Language);
+            SaveConfig();
+            tray.Text = ComposeTooltip(lastPlans);
         }
 
         private void SaveConfig()
@@ -478,19 +562,21 @@ namespace PowerHUB
             catch (Exception ex) { Logger.Error("配置保存失败：" + ex.Message); }
         }
 
-        private void RestartDeviceMonitor()
+        // 设置页改动后应用：监控运行中只更新参数并立刻补一轮轮询（不重启线程，避免卡住面板）；
+        // 只有关闭监控、或监控尚未启动时才真正停止/启动
+        private void ApplyDeviceSettings()
         {
-            try { if (deviceManager != null) deviceManager.Dispose(); } catch { }
-            deviceManager = null;
             if (!cfg.DeviceBatteryEnabled)
             {
+                try { if (deviceManager != null) deviceManager.Dispose(); } catch { }
+                deviceManager = null;
                 batteryReadings = new List<BatteryReading>();
                 if (popupForm != null && !popupForm.IsDisposed && popupForm.Visible)
                     popupForm.UpdateDeviceReadings(batteryReadings);
                 return;
             }
-            StartDeviceMonitor();
-            try { if (deviceManager != null) deviceManager.RequestRefresh(); } catch { }
+            if (deviceManager == null) StartDeviceMonitor();
+            else deviceManager.Reconfigure(cfg.RefreshInterval, cfg.KeepLastReading, cfg.ShowDisconnected);
         }
 
         private void ExitApp()
@@ -500,16 +586,18 @@ namespace PowerHUB
             try { refreshTimer.Stop(); } catch { }
             try { ClosePopupMenu(); } catch { }
             try { tray.Visible = false; tray.Dispose(); } catch { }
-            if (currentIcon != null) { currentIcon.Dispose(); currentIcon = null; }
+            foreach (Icon icon in iconCache) if (icon != null) icon.Dispose();
             try { ownerForm.Close(); } catch { }
             Application.Exit();
         }
 
+        // 面板是否需要重建，只看计划集合本身（增删、改名、排序）。激活项变化不算：那走 SyncActivePlan 原地改磁贴，
+        // 面板开着时外部切换不会让整个面板重建闪一下
         private static string Signature(List<PlanInfo> plans)
         {
             var sb = new StringBuilder();
             foreach (PlanInfo p in plans)
-                sb.Append(p.Guid.ToString("D")).Append('|').Append(p.IsActive ? '1' : '0').Append('|').Append(p.Name).Append('\n');
+                sb.Append(p.Guid.ToString("D")).Append('|').Append(p.Name).Append('\n');
             return sb.ToString();
         }
 
@@ -518,16 +606,18 @@ namespace PowerHUB
         {
             PlanInfo active = null;
             foreach (PlanInfo p in plans) { if (p.IsActive) { active = p; break; } }
-            StringBuilder sb = new StringBuilder("电源计划：");
-            sb.Append(active != null ? active.Name : "未知");
+            StringBuilder sb = new StringBuilder(UiText.T("电源计划：", "Power plan: "));
+            sb.Append(active != null ? active.Name : UiText.T("未知", "Unknown"));
             foreach (BatteryReading r in batteryReadings)
             {
                 if (!r.BatteryPercent.HasValue) continue;
-                string label = r.DeviceType == DeviceKind.Mouse ? "鼠标" : r.DeviceType == DeviceKind.Headset ? "耳机" :
-                               r.DeviceType == DeviceKind.Keyboard ? "键盘" : "外设";
-                string suffix = r.Status == DeviceStatus.Charging ? "充电" :
-                                r.Status == DeviceStatus.Asleep ? "休眠" :
-                                r.Status == DeviceStatus.Full ? "满电" : "";
+                string label = r.DeviceType == DeviceKind.Mouse ? UiText.T("鼠标", "Mouse") :
+                               r.DeviceType == DeviceKind.Headset ? UiText.T("耳机", "Headset") :
+                               r.DeviceType == DeviceKind.Keyboard ? UiText.T("键盘", "Keyboard") : UiText.T("外设", "Device");
+                string status = r.Status == DeviceStatus.Charging ? UiText.T("充电", "charging") :
+                                r.Status == DeviceStatus.Asleep ? UiText.T("休眠", "sleeping") :
+                                r.Status == DeviceStatus.Full ? UiText.T("满电", "full") : "";
+                string suffix = string.IsNullOrEmpty(status) ? "" : UiText.IsEnglish ? " (" + status + ")" : status;
                 string piece = " · " + label + " " + r.BatteryPercent.Value + "%" + suffix;
                 if (sb.Length + piece.Length > 63) break;
                 sb.Append(piece);
@@ -541,7 +631,7 @@ namespace PowerHUB
         private void StartDeviceMonitor()
         {
             if (!cfg.DeviceBatteryEnabled) return;
-            deviceManager = new DeviceManager(cfg.RefreshInterval, cfg.KeepLastReading, cfg.ShowDisconnected, cfg.StandardHidBattery);
+            deviceManager = new DeviceManager(cfg.RefreshInterval, cfg.KeepLastReading, cfg.ShowDisconnected);
             deviceManager.LowBatteryAlert = cfg.LowBatteryAlert;
             deviceManager.LowBatteryThreshold = cfg.LowBatteryThreshold;
             deviceManager.Updated += delegate { PostBatteryUpdate(); };
@@ -560,8 +650,10 @@ namespace PowerHUB
             try
             {
                 tray.BalloonTipIcon = ToolTipIcon.Warning;
-                tray.BalloonTipTitle = "外设电量偏低";
-                tray.BalloonTipText = reading.DeviceName + " 仅剩 " + reading.BatteryPercent.Value + "%，请及时充电。";
+                tray.BalloonTipTitle = UiText.T("外设电量偏低", "Low device battery");
+                tray.BalloonTipText = UiText.T(
+                    reading.DeviceName + " 仅剩 " + reading.BatteryPercent.Value + "%，请及时充电。",
+                    reading.DeviceName + " is at " + reading.BatteryPercent.Value + "%. Please charge it.");
                 tray.ShowBalloonTip(4000);
                 Logger.Info("低电量提醒：" + reading.DeviceName + " " + reading.BatteryPercent.Value + "%");
             }
@@ -578,7 +670,12 @@ namespace PowerHUB
         {
             if (deviceManager == null) return;
             batteryReadings = deviceManager.Snapshot();
-            try { tray.Text = ComposeTooltip(lastPlans); } catch { }
+            try
+            {
+                string text = ComposeTooltip(lastPlans);
+                if (text != tray.Text) tray.Text = text; // 切换过程中提示是“正在切换…”，电量更新不去覆盖它
+            }
+            catch { } // 退出过程中托盘可能已销毁
             if (popupForm != null && !popupForm.IsDisposed && popupForm.Visible)
                 popupForm.UpdateDeviceReadings(batteryReadings);
         }
@@ -587,6 +684,16 @@ namespace PowerHUB
 
         private List<PlanInfo> GetPlans()
         {
+#if POWERHUB_PREVIEW
+            if (previewPlans != null)
+            {
+                // 每次返回一份拷贝：调用方改 IsActive 不会影响预览脚本手里的“系统状态”
+                var copy = new List<PlanInfo>();
+                foreach (PlanInfo p in previewPlans) copy.Add(new PlanInfo { Guid = p.Guid, Name = p.Name, IsActive = p.IsActive });
+                lastPlans = copy;
+                return copy;
+            }
+#endif
             lastPlanError = 0;
             var plans = new List<PlanInfo>();
             for (uint index = 0; ; index++)
@@ -734,1611 +841,109 @@ namespace PowerHUB
         // ---- 图标：渐变圆角方块 + 白色电池（内含闪电），颜色随档位变化 ----
 
         // 档位语义：绿=弱档（电影/安静），蓝=中档（AI/日常），红=强档（游戏/高性能）
+        // 同档位内切换、改名都复用缓存，不重新出图，托盘图标不会无谓闪烁
         private void ApplyIconForActive(List<PlanInfo> plans)
         {
             PlanInfo active = null;
             foreach (PlanInfo p in plans) { if (p.IsActive) { active = p; break; } }
             int rank = active != null ? PlanRank(active.Name) : 1;
 
-            Icon newIcon = CreateIcon(rank);
-            Icon old = currentIcon;
-            tray.Icon = newIcon;
-            currentIcon = newIcon;
-            if (old != null) old.Dispose();
-        }
-
-        private static Color C(int r, int g, int b) { return Color.FromArgb(r, g, b); }
-
-        // 各档位主题色（iOS 系统色系）：图标与菜单色点共用
-        private static void ThemePalette(int rank, out Color top, out Color mid, out Color bottom, out Color inner)
-        {
-            if (rank == 0)      { top = C(0x6E, 0xE9, 0x97); mid = C(0x34, 0xC7, 0x59); bottom = C(0x1F, 0xA8, 0x45); inner = C(0x1B, 0x9A, 0x3E); }
-            else if (rank == 2) { top = C(0xFF, 0x8A, 0x78); mid = C(0xFF, 0x3B, 0x30); bottom = C(0xDE, 0x2C, 0x22); inner = C(0xC8, 0x28, 0x1F); }
-            else                { top = C(0x64, 0xB5, 0xFF); mid = C(0x0A, 0x84, 0xFF); bottom = C(0x00, 0x63, 0xD6); inner = C(0x00, 0x59, 0xC2); }
-        }
-
-        private static Icon CreateIcon(int rank)
-        {
-            // 按“托盘真实显示尺寸”出图：超采样绘制后高质量缩到目标尺寸，系统零缩放显示。
-            int target = (int)Math.Round(16f * DeviceDpi / 96f);
-            if (target < 16) target = 16;
-            if (target > 64) target = 64;
-
-            using (Bitmap bmp = RenderIconBitmap(rank, target))
-            {
-                IntPtr hIcon = bmp.GetHicon();
-                try { return (Icon)Icon.FromHandle(hIcon).Clone(); }
-                finally { DestroyIcon(hIcon); }
-            }
-        }
-
-        // 2x（小尺寸 4x）超采样画布绘制（画法使用 64 逻辑坐标），再双三次缩到 size
-        internal static Bitmap RenderIconBitmap(int rank, int size)
-        {
-            bool small = size <= 28; // 托盘 16~20px：细节会被插值抹平，改走简化画法
-            int ss = Math.Max(2, size * (small ? 4 : 2));
-            using (var design = new Bitmap(ss, ss))
-            using (Graphics gd = Graphics.FromImage(design))
-            {
-                gd.SmoothingMode = SmoothingMode.AntiAlias;
-                gd.ScaleTransform(ss / 64f, ss / 64f);
-                DrawIconArtwork(gd, rank, small);
-
-                var bmp = new Bitmap(size, size);
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.CompositingQuality = CompositingQuality.HighQuality;
-                    g.DrawImage(design, new Rectangle(0, 0, size, size), new Rectangle(0, 0, ss, ss), GraphicsUnit.Pixel);
-                }
-                return bmp;
-            }
-        }
-
-        private static void DrawIconArtwork(Graphics gd, int rank, bool small)
-        {
-            Color top, mid, bottom, inner;
-            ThemePalette(rank, out top, out mid, out bottom, out inner);
-
-            using (GraphicsPath tile = Squircle(new RectangleF(0.5f, 0.5f, 63f, 63f)))
-            {
-                using (var gradient = new LinearGradientBrush(new Rectangle(0, 0, 64, 64), top, bottom, 90f))
-                {
-                    var blend = new ColorBlend(3);
-                    blend.Colors = new[] { top, mid, bottom };
-                    blend.Positions = new[] { 0f, 0.55f, 1f };
-                    gradient.InterpolationColors = blend;
-                    gd.FillPath(gradient, tile);
-                }
-                // 顶部一层极淡的受光；小尺寸上它只会让电池边缘发灰，故省略
-                if (!small)
-                {
-                    gd.SetClip(tile);
-                    using (var sheen = new LinearGradientBrush(new RectangleF(0f, 0f, 64f, 30f),
-                        Color.FromArgb(26, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f))
-                        gd.FillRectangle(sheen, new RectangleF(0f, 0f, 64f, 30f));
-                    gd.ResetClip();
-                }
-            }
-
-            // 实心白电池 + 档位色闪电：小尺寸时主体放大、闪电加粗，否则缩到 20px 直接糊掉
-            RectangleF bodyRect = small ? new RectangleF(11f, 21.5f, 36f, 21f) : new RectangleF(13f, 22.5f, 32f, 19f);
-            RectangleF capRect = small ? new RectangleF(49.5f, 27f, 6f, 11f) : new RectangleF(47.5f, 27.5f, 5f, 9f);
-            using (var white = new SolidBrush(Color.White))
-            {
-                using (GraphicsPath body = RoundedRect(bodyRect, small ? 5.5f : 5f))
-                    gd.FillPath(white, body);
-                using (GraphicsPath cap = RoundedRect(capRect, small ? 2.4f : 2.2f))
-                    gd.FillPath(white, cap);
-            }
-            using (GraphicsPath bolt = BoltPath(29f, 32f, small ? 1.15f : 1f))
-            {
-                using (var fill = new SolidBrush(inner))
-                    gd.FillPath(fill, bolt);
-                using (var rounder = new Pen(inner, small ? 3.4f : 2f) { LineJoin = LineJoin.Round })
-                    gd.DrawPath(rounder, bolt);
-            }
-        }
-
-        // 六段式闪电（圆角拐点），中心 + 缩放可调
-        internal static GraphicsPath BoltPath(float cx, float cy, float s)
-        {
-            PointF[] pts =
-            {
-                new PointF(cx + 2.5f * s, cy - 6f * s),
-                new PointF(cx - 4.5f * s, cy + 1.5f * s),
-                new PointF(cx - 0.5f * s, cy + 1.5f * s),
-                new PointF(cx - 2.5f * s, cy + 6f * s),
-                new PointF(cx + 4.5f * s, cy - 2f * s),
-                new PointF(cx + 0.5f * s, cy - 2f * s)
-            };
-            var path = new GraphicsPath();
-            path.AddPolygon(pts);
-            return path;
-        }
-
-        // /export-icons：导出三档图标 PNG（256px）到 assets/，供 README 配图
-        internal static void ExportIcons(string dir)
-        {
-            string[] names = { "green", "blue", "red" };
-            string outDir = Path.Combine(dir, "assets");
-            Directory.CreateDirectory(outDir);
-            for (int rank = 0; rank < 3; rank++)
-            {
-                string file = Path.Combine(outDir, "icon-" + names[rank] + ".png");
-                using (Bitmap bmp = RenderIconBitmap(rank, 256))
-                    bmp.Save(file, System.Drawing.Imaging.ImageFormat.Png);
-            }
-        }
-
-        // iOS 风格连续圆角：超椭圆 |x/a|^n + |y/b|^n = 1（n≈5），采样成多边形
-        private static GraphicsPath Squircle(RectangleF r)
-        {
-            var path = new GraphicsPath();
-            const int steps = 192;
-            const double n = 5.0;
-            double p = 2.0 / n;
-            float cx = r.X + r.Width / 2f;
-            float cy = r.Y + r.Height / 2f;
-            float a = r.Width / 2f;
-            float b = r.Height / 2f;
-            PointF[] pts = new PointF[steps];
-            for (int i = 0; i < steps; i++)
-            {
-                double t = 2.0 * Math.PI * i / steps;
-                double ct = Math.Cos(t);
-                double st = Math.Sin(t);
-                pts[i] = new PointF(
-                    (float)(cx + a * Math.Sign(ct) * Math.Pow(Math.Abs(ct), p)),
-                    (float)(cy + b * Math.Sign(st) * Math.Pow(Math.Abs(st), p)));
-            }
-            path.AddPolygon(pts);
-            return path;
-        }
-
-        private static GraphicsPath RoundedRect(RectangleF r, float radius)
-        {
-            var path = new GraphicsPath();
-            float d = radius * 2f;
-            path.AddArc(r.X, r.Y, d, d, 180f, 90f);
-            path.AddArc(r.Right - d, r.Y, d, d, 270f, 90f);
-            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0f, 90f);
-            path.AddArc(r.X, r.Bottom - d, d, d, 90f, 90f);
-            path.CloseFigure();
-            return path;
-        }
-
-        // ---- 托盘弹出菜单的圆角与 DPI 度量 ----
-
-        // 度量基准：设计稿在这台 120 DPI（125%）机器上定稿，故以 120 为锚点等比缩放。
-        // 120 DPI 时 S() 恒等（与已验收稿逐像素一致），100%/150% 机器上留白与色点跟着字号一起缩。
-        private static readonly float DeviceDpi = GetDeviceDpi();
-
-        private static float GetDeviceDpi()
-        {
-            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX;
-        }
-
-        private static int S(int designPx)
-        {
-            return (int)Math.Round(designPx * DeviceDpi / 120f);
-        }
-
-        private static float S(float designPx)
-        {
-            return designPx * DeviceDpi / 120f;
-        }
-
-        // ---- UI 字体：内嵌 Poppins Bold（SIL OFL 开源，进程内注册，免安装），加载失败回退微软雅黑 ----
-
-        [DllImport("gdi32.dll")]
-        private static extern IntPtr AddFontMemResourceEx(IntPtr pbFont, uint cbFont, IntPtr pdv, ref uint pcFonts);
-
-        private static readonly PrivateFontCollection privateFonts = new PrivateFontCollection();
-        private static readonly FontFamily uiFamily = LoadUiFontFamily();
-
-        // AddFontMemResourceEx 只让 GDI 看到字体；GDI+ 的家族解析必须走 PrivateFontCollection，
-        // 否则 new Font("Poppins") 会静默回退到 Microsoft Sans Serif，标题和数字全是错的字体。
-        private static FontFamily LoadUiFontFamily()
-        {
-            try
-            {
-                using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("PowerHUB.Fonts.PoppinsBold.ttf"))
-                {
-                    if (s == null) return null;
-                    byte[] data = new byte[s.Length];
-                    int read = 0;
-                    while (read < data.Length)
-                    {
-                        int n = s.Read(data, read, data.Length - read);
-                        if (n <= 0) break;
-                        read += n;
-                    }
-                    IntPtr mem = Marshal.AllocHGlobal(data.Length); // 内存需在进程生命周期内保留，供 GDI 取字形
-                    Marshal.Copy(data, 0, mem, data.Length);
-                    uint count = 0;
-                    AddFontMemResourceEx(mem, (uint)data.Length, IntPtr.Zero, ref count);
-                    privateFonts.AddMemoryFont(mem, data.Length);
-                    return privateFonts.Families.Length > 0 ? privateFonts.Families[0] : null;
-                }
-            }
-            catch { return null; }
-        }
-
-        private static Font UiFont(float size, FontStyle style)
-        {
-            return uiFamily != null ? new Font(uiFamily, size, style) : new Font(UiTextFamily, size, style);
-        }
-
-        // 中文正文用系统字体（Poppins 没有中文字形，混排会回退得很难看）；字号按设计锚点 120 DPI 等比缩放
-        private const string UiTextFamily = "Microsoft YaHei UI";
-
-        private static Font F(string family, float designPt, FontStyle style)
-        {
-            float pt = designPt * DeviceDpi / 120f;
-            if (string.Equals(family, "Poppins", StringComparison.OrdinalIgnoreCase) && uiFamily != null)
-                return new Font(uiFamily, pt, style);
-            return new Font(family, pt, style);
-        }
-
-        // ---- 托盘悬浮面板：控制中心风格（卡片 / 磁贴 / 底部工具条），不提供独立主窗口 ----
-        private sealed class TrayPopupForm : Form
-        {
-            private readonly TrayContext owner;
-            private List<PlanInfo> plans;
-            private bool autoRun;
-            private List<BatteryReading> readings;
-            private readonly List<PopupDeviceRow> deviceRows = new List<PopupDeviceRow>();
-            private bool settingsOpen;
-            private readonly Timer fadeTimer;
-
-            private const int DesignWidth = 372;
-            private const int Pad = 14;
-            private const int Gap = 8;
-
-            private static Color Bg { get { return UiColors.Background; } }
-            private static Color Card { get { return UiColors.Card; } }
-            private static Color CardBorder { get { return UiColors.CardBorder; } }
-            private static Color Track { get { return UiColors.Track; } }
-            private static Color TextMain { get { return UiColors.TextMain; } }
-            private static Color TextSub { get { return UiColors.TextSub; } }
-            private static Color IconInk { get { return UiColors.IconInk; } }
-            private static Color LowColor { get { return UiColors.Low; } }
-            private static Color ChargingColor { get { return UiColors.Charging; } }
-
-            private static readonly Font FontBrand = TrayContext.F("Poppins", 11.5f, FontStyle.Bold);
-            private static readonly Font FontSection = TrayContext.F(UiTextFamily, 8.4f, FontStyle.Bold);
-            private static readonly Font FontName = TrayContext.F(UiTextFamily, 9.4f, FontStyle.Bold);
-            private static readonly Font FontCaption = TrayContext.F(UiTextFamily, 8.2f, FontStyle.Regular);
-            private static readonly Font FontPercent = TrayContext.F("Poppins", 15f, FontStyle.Bold);
-            private static readonly Font FontChip = TrayContext.F(UiTextFamily, 8.2f, FontStyle.Regular);
-
-            public TrayPopupForm(TrayContext owner, List<PlanInfo> plans, bool autoRun, List<BatteryReading> readings)
-            {
-                this.owner = owner;
-                this.plans = plans ?? new List<PlanInfo>();
-                this.autoRun = autoRun;
-                this.readings = readings ?? new List<BatteryReading>();
-                FormBorderStyle = FormBorderStyle.None;
-                ShowInTaskbar = false;
-                StartPosition = FormStartPosition.Manual;
-                TopMost = true;
-                BackColor = Bg;
-                Padding = Padding.Empty;
-                DoubleBuffered = true;
-                Opacity = 0D;
-                System.ComponentModel.Container container = new System.ComponentModel.Container();
-                fadeTimer = new Timer(container) { Interval = 12 };
-                fadeTimer.Tick += delegate
-                {
-                    double value = Opacity + 0.12;
-                    if (value >= 1D) { Opacity = 1D; fadeTimer.Stop(); }
-                    else Opacity = value;
-                };
-                BuildMainView();
-            }
-
-            internal void StartFadeIn()
-            {
-                Opacity = 0D;
-                fadeTimer.Stop();
-                fadeTimer.Start();
-            }
-
-            protected override CreateParams CreateParams
-            {
-                get
-                {
-                    CreateParams cp = base.CreateParams;
-                    cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
-                    cp.ExStyle |= 0x00000080;    // WS_EX_TOOLWINDOW
-                    return cp;
-                }
-            }
-
-            public void RefreshData(List<PlanInfo> newPlans, bool currentAutoRun, List<BatteryReading> newReadings)
-            {
-                plans = newPlans ?? new List<PlanInfo>();
-                autoRun = currentAutoRun;
-                readings = newReadings ?? new List<BatteryReading>();
-                Rebuild();
-            }
-
-            private void Rebuild()
-            {
-                if (settingsOpen) BuildSettingsView();
-                else BuildMainView();
-            }
-
-            // 电量刷新：设备集合不变时原地更新各行，避免重建控件导致的闪烁
-            public void UpdateDeviceReadings(List<BatteryReading> newReadings)
-            {
-                if (newReadings == null) return;
-                if (settingsOpen) { readings = newReadings; return; }
-                if (DeviceSignature(newReadings) != DeviceSignature(readings))
-                {
-                    readings = newReadings;
-                    BuildMainView();
-                    return;
-                }
-                readings = newReadings;
-                foreach (PopupDeviceRow row in deviceRows)
-                {
-                    foreach (BatteryReading r in newReadings)
-                    {
-                        if (r.DeviceId == row.Key) { row.SetReading(r); break; }
-                    }
-                }
-            }
-
-            private static string DeviceSignature(List<BatteryReading> list)
-            {
-                if (list == null) return "";
-                StringBuilder sb = new StringBuilder();
-                foreach (BatteryReading r in list) sb.Append(r.DeviceId).Append('|');
-                return sb.ToString();
-            }
-
-            private void BuildMainView()
-            {
-                settingsOpen = false;
-                ClearControls();
-                deviceRows.Clear();
-                int w = TrayContext.S(DesignWidth);
-                int x = TrayContext.S(Pad);
-                int innerW = w - x * 2;
-                int gap = TrayContext.S(Gap);
-                int y = TrayContext.S(Pad);
-
-                int headerH = TrayContext.S(66);
-                PopupHeader header = new PopupHeader(GetActiveModeText(), GetActiveRank());
-                header.SetBounds(x, y, innerW, headerH);
-                Controls.Add(header);
-
-                string themeText = ThemeShortText();
-                int chipW = TextRenderer.MeasureText(themeText, FontChip).Width + TrayContext.S(24);
-                PopupChipButton themeChip = new PopupChipButton(themeText);
-                themeChip.SetBounds(x + innerW - chipW - TrayContext.S(12), y + (headerH - TrayContext.S(24)) / 2, chipW, TrayContext.S(24));
-                themeChip.Click += delegate { owner.CycleTheme(); };
-                Controls.Add(themeChip);
-                themeChip.BringToFront(); // WinForms 中先加入的控件在最上层，必须显式提到前面
-                y += headerH + TrayContext.S(16);
-
-                if (owner.cfg.ShowPowerPlan && plans.Count > 0)
-                {
-                    AddSectionLabel(x, ref y, innerW, "电源模式");
-                    int n = plans.Count;
-                    int cols = n <= 4 ? n : 1;
-                    int rows = (n + cols - 1) / cols;
-                    int tileH = cols == 1 ? TrayContext.S(48) : TrayContext.S(74);
-                    int tileW = (innerW - gap * (cols - 1)) / cols;
-                    for (int i = 0; i < n; i++)
-                    {
-                        PlanInfo plan = plans[i];
-                        int r = i / cols, c = i % cols;
-                        PopupPlanTile tile = new PopupPlanTile(plan.Name, owner.PlanRank(plan.Name), plan.IsActive, cols == 1);
-                        tile.SetBounds(x + c * (tileW + gap), y + r * (tileH + gap), tileW, tileH);
-                        Guid guid = plan.Guid;
-                        tile.Click += delegate { owner.ClosePopupMenu(); owner.ActivatePlan(guid); };
-                        Controls.Add(tile);
-                    }
-                    y += rows * tileH + (rows - 1) * gap + TrayContext.S(16);
-                }
-
-                if (owner.cfg.ShowDeviceBattery && readings.Count > 0)
-                {
-                    AddSectionLabel(x, ref y, innerW, "已连接设备");
-                    int rowH = TrayContext.S(80);
-                    for (int i = 0; i < readings.Count; i++)
-                    {
-                        PopupDeviceRow row = new PopupDeviceRow(readings[i]);
-                        row.SetBounds(x, y, innerW, rowH);
-                        Controls.Add(row);
-                        deviceRows.Add(row);
-                        y += rowH + gap;
-                    }
-                    y += TrayContext.S(16) - gap;
-                }
-
-                AutoStartRow autoRow = new AutoStartRow(autoRun);
-                autoRow.SetBounds(x, y, innerW, TrayContext.S(46));
-                autoRow.Click += delegate
-                {
-                    bool want = !owner.IsAutoRun();
-                    bool ok = owner.SetAutoRun(want);
-                    autoRun = owner.SafeIsAutoRun();
-                    if (!ok || autoRun != want)
-                    {
-                        try
-                        {
-                            owner.tray.BalloonTipTitle = "设置失败";
-                            owner.tray.BalloonTipText = want
-                                ? "无法启用开机自动启动（注册表写入失败）。"
-                                : "无法取消开机自动启动（注册表写入失败）。";
-                            owner.tray.ShowBalloonTip(2000);
-                        }
-                        catch { }
-                    }
-                    BuildMainView();
-                };
-                Controls.Add(autoRow);
-                y += TrayContext.S(46) + TrayContext.S(16);
-
-                int btnH = TrayContext.S(40);
-                int gearW = TrayContext.S(40);
-                int btnW = (innerW - gearW - gap * 3) / 3;
-                PopupFooterButton refreshButton = new PopupFooterButton("刷新", RowGlyph.Refresh, false);
-                refreshButton.SetBounds(x, y, btnW, btnH);
-                refreshButton.Click += delegate { owner.ForceRefresh(); };
-                Controls.Add(refreshButton);
-
-                PopupFooterButton optionsButton = new PopupFooterButton("电源选项", RowGlyph.Sliders, false);
-                optionsButton.SetBounds(x + btnW + gap, y, btnW, btnH);
-                optionsButton.Click += delegate
-                {
-                    owner.ClosePopupMenu();
-                    TrayContext.OpenPowerOptions();
-                };
-                Controls.Add(optionsButton);
-
-                PopupFooterButton exitButton = new PopupFooterButton("退出", RowGlyph.LogOut, true);
-                exitButton.SetBounds(x + (btnW + gap) * 2, y, btnW, btnH);
-                exitButton.Click += delegate { owner.ExitApp(); };
-                Controls.Add(exitButton);
-
-                PopupFooterButton settingsButton = new PopupFooterButton("", RowGlyph.Gear, false);
-                settingsButton.AccessibleName = "设置";
-                settingsButton.SetBounds(x + (btnW + gap) * 3, y, gearW, btnH);
-                settingsButton.Click += delegate { BuildSettingsView(); };
-                Controls.Add(settingsButton);
-                y += btnH + TrayContext.S(Pad);
-
-                ClientSize = new Size(w, y);
-                ApplyPopupRegion();
-            }
-
-            internal void BuildSettingsView()
-            {
-                settingsOpen = true;
-                ClearControls();
-                deviceRows.Clear();
-                int w = TrayContext.S(DesignWidth);
-                int x = TrayContext.S(Pad);
-                int innerW = w - x * 2;
-                int gap = TrayContext.S(Gap);
-                int y = TrayContext.S(Pad);
-
-                int headerH = TrayContext.S(66);
-                PopupHeader header = new PopupHeader("设置", GetActiveRank());
-                header.SetBounds(x, y, innerW, headerH);
-                Controls.Add(header);
-                y += headerH + TrayContext.S(16);
-
-                int rowH = TrayContext.S(54);
-
-                AddSectionLabel(x, ref y, innerW, "外观");
-                PopupSegmentRow themeRow = new PopupSegmentRow("主题",
-                    new string[] { "跟随系统", "浅色", "深色" },
-                    ThemeManager.Mode == "Light" ? 1 : ThemeManager.Mode == "Dark" ? 2 : 0,
-                    delegate(int i) { owner.SetTheme(i == 0 ? "System" : i == 1 ? "Light" : "Dark"); });
-                themeRow.SetBounds(x, y, innerW, rowH);
-                Controls.Add(themeRow);
-                y += rowH + gap;
-
-                AddSectionLabel(x, ref y, innerW, "设备电量");
-
-                PopupToggleRow monitorRow = new PopupToggleRow("电量监控", "轮询 2.4G 接收器读取外设电量",
-                    owner.cfg.DeviceBatteryEnabled,
-                    delegate(bool on)
-                    {
-                        owner.cfg.DeviceBatteryEnabled = on;
-                        owner.SaveConfig();
-                        owner.RestartDeviceMonitor();
-                    });
-                monitorRow.SetBounds(x, y, innerW, rowH);
-                Controls.Add(monitorRow);
-                y += rowH + gap;
-
-                PopupToggleRow alertRow = new PopupToggleRow("低电量提醒", "跌破阈值且未充电时弹一次气泡",
-                    owner.cfg.LowBatteryAlert,
-                    delegate(bool on)
-                    {
-                        owner.cfg.LowBatteryAlert = on;
-                        owner.SaveConfig();
-                        if (owner.deviceManager != null) owner.deviceManager.LowBatteryAlert = on;
-                    });
-                alertRow.SetBounds(x, y, innerW, rowH);
-                Controls.Add(alertRow);
-                y += rowH + gap;
-
-                PopupStepperRow thresholdRow = null;
-                thresholdRow = new PopupStepperRow("低电量阈值", "低于该百分比视为低电量",
-                    owner.cfg.LowBatteryThreshold + "%",
-                    delegate(int step)
-                    {
-                        int value = owner.cfg.LowBatteryThreshold + step * 5;
-                        if (value < 5) value = 5;
-                        if (value > 50) value = 50;
-                        owner.cfg.LowBatteryThreshold = value;
-                        owner.SaveConfig();
-                        if (owner.deviceManager != null) owner.deviceManager.LowBatteryThreshold = value;
-                        thresholdRow.SetValueText(value + "%");
-                    });
-                thresholdRow.SetBounds(x, y, innerW, rowH);
-                Controls.Add(thresholdRow);
-                y += rowH + gap;
-
-                PopupStepperRow intervalRow = null;
-                intervalRow = new PopupStepperRow("刷新间隔", "后台轮询电量的周期",
-                    owner.cfg.RefreshInterval + " 秒",
-                    delegate(int step)
-                    {
-                        int value = owner.cfg.RefreshInterval + step * 5;
-                        if (value < 5) value = 5;
-                        if (value > 300) value = 300;
-                        owner.cfg.RefreshInterval = value;
-                        owner.SaveConfig();
-                        owner.RestartDeviceMonitor();
-                        intervalRow.SetValueText(value + " 秒");
-                    });
-                intervalRow.SetBounds(x, y, innerW, rowH);
-                Controls.Add(intervalRow);
-                y += rowH + gap;
-
-                PopupToggleRow keepRow = new PopupToggleRow("保留上次读数", "休眠或关机时仍显示最后电量",
-                    owner.cfg.KeepLastReading,
-                    delegate(bool on)
-                    {
-                        owner.cfg.KeepLastReading = on;
-                        owner.SaveConfig();
-                        owner.RestartDeviceMonitor();
-                    });
-                keepRow.SetBounds(x, y, innerW, rowH);
-                Controls.Add(keepRow);
-                y += rowH + gap;
-
-                PopupToggleRow disconnectedRow = new PopupToggleRow("显示已断开设备", "接收器拔出后仍在列表保留该设备",
-                    owner.cfg.ShowDisconnected,
-                    delegate(bool on)
-                    {
-                        owner.cfg.ShowDisconnected = on;
-                        owner.SaveConfig();
-                        owner.RestartDeviceMonitor();
-                    });
-                disconnectedRow.SetBounds(x, y, innerW, rowH);
-                Controls.Add(disconnectedRow);
-                y += rowH + gap;
-
-                PopupToggleRow standardRow = new PopupToggleRow("标准 HID 电量（实验）", "只读声明 Battery Strength 的未知设备",
-                    owner.cfg.StandardHidBattery,
-                    delegate(bool on)
-                    {
-                        owner.cfg.StandardHidBattery = on;
-                        owner.SaveConfig();
-                        owner.RestartDeviceMonitor();
-                    });
-                standardRow.SetBounds(x, y, innerW, rowH);
-                Controls.Add(standardRow);
-                y += rowH + TrayContext.S(16);
-
-                int btnH = TrayContext.S(40);
-                int btnW = (innerW - gap) / 2;
-                PopupFooterButton backButton = new PopupFooterButton("返回", RowGlyph.ArrowLeft, false);
-                backButton.SetBounds(x, y, btnW, btnH);
-                backButton.Click += delegate { BuildMainView(); };
-                Controls.Add(backButton);
-
-                PopupFooterButton exitButton = new PopupFooterButton("退出", RowGlyph.LogOut, true);
-                exitButton.SetBounds(x + btnW + gap, y, btnW, btnH);
-                exitButton.Click += delegate { owner.ExitApp(); };
-                Controls.Add(exitButton);
-                y += btnH + TrayContext.S(Pad);
-
-                ClientSize = new Size(w, y);
-                ApplyPopupRegion();
-            }
-
-            private void AddSectionLabel(int x, ref int y, int width, string text)
-            {
-                PopupSectionLabel label = new PopupSectionLabel(text);
-                label.SetBounds(x + TrayContext.S(4), y, width - TrayContext.S(8), TrayContext.S(18));
-                Controls.Add(label);
-                y += TrayContext.S(18) + TrayContext.S(8);
-            }
-
-            private string GetActiveModeText()
-            {
-                foreach (PlanInfo p in plans)
-                    if (p.IsActive) return "当前：" + p.Name;
-                return "当前：未知模式";
-            }
-
-            private int GetActiveRank()
-            {
-                foreach (PlanInfo p in plans)
-                    if (p.IsActive) return owner.PlanRank(p.Name);
-                return 1;
-            }
-
-            private static string ThemeShortText()
-            {
-                if (string.Equals(ThemeManager.Mode, "Light", StringComparison.OrdinalIgnoreCase)) return "浅色主题";
-                if (string.Equals(ThemeManager.Mode, "Dark", StringComparison.OrdinalIgnoreCase)) return "深色主题";
-                return "跟随系统";
-            }
-
-            private void ClearControls()
-            {
-                for (int i = Controls.Count - 1; i >= 0; i--)
-                {
-                    Control c = Controls[i];
-                    Controls.RemoveAt(i);
-                    c.Dispose();
-                }
-            }
-
-            private void ApplyPopupRegion()
-            {
-                Region old = Region;
-                using (GraphicsPath path = TrayContext.RoundedRect(new RectangleF(0, 0, Width, Height), TrayContext.S(16)))
-                    Region = new Region(path);
-                if (old != null) old.Dispose();
-                Invalidate();
-            }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                base.OnPaint(e);
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using (Pen pen = new Pen(ThemeManager.IsDark ? Color.FromArgb(64, 70, 84) : Color.FromArgb(214, 219, 228)))
-                using (GraphicsPath path = TrayContext.RoundedRect(new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), TrayContext.S(16)))
-                    e.Graphics.DrawPath(pen, path);
-            }
-
-            // ---- 配色工具 ----
-
-            private static Color Mix(Color a, Color b, float t)
-            {
-                return Color.FromArgb(
-                    (int)Math.Round(a.R + (b.R - a.R) * t),
-                    (int)Math.Round(a.G + (b.G - a.G) * t),
-                    (int)Math.Round(a.B + (b.B - a.B) * t));
-            }
-
-            private static Color Accent(int rank)
-            {
-                return rank == 0 ? Color.FromArgb(52, 199, 89) : rank == 2 ? Color.FromArgb(255, 59, 48) : Color.FromArgb(0, 122, 255);
-            }
-
-            private static Color AccentLight(int rank)
-            {
-                return Mix(Accent(rank), Color.White, 0.22f);
-            }
-
-            private static Color Tint(int rank)
-            {
-                return ThemeManager.IsDark
-                    ? Mix(Accent(rank), Color.FromArgb(40, 44, 54), 0.74f)
-                    : Mix(Accent(rank), Color.White, 0.86f);
-            }
-
-            private static Color DangerInk()
-            {
-                return ThemeManager.IsDark ? Color.FromArgb(255, 138, 128) : Color.FromArgb(200, 44, 34);
-            }
-
-            private static Color DangerFill()
-            {
-                return ThemeManager.IsDark ? Color.FromArgb(66, 38, 38) : Color.FromArgb(255, 236, 233);
-            }
-
-            // 卡片底：圆角填充 + 1px 发丝描边
-            private static void PaintCard(Graphics g, RectangleF r, float radius, Color fill, Color border)
-            {
-                using (GraphicsPath path = TrayContext.RoundedRect(r, radius))
-                using (SolidBrush brush = new SolidBrush(fill)) g.FillPath(brush, path);
-                if (border.A == 0) return;
-                RectangleF inset = new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f);
-                using (GraphicsPath path = TrayContext.RoundedRect(inset, Math.Max(1f, radius - 0.5f)))
-                using (Pen pen = new Pen(border, 1f)) g.DrawPath(pen, path);
-            }
-
-            // 字体度量换算：不同字体的行框高度差别很大（Poppins 约 1.4em，雅黑约 1.32em），
-            // 混排时按基线对齐才不会被裁切或错位。
-            private static int AscentPx(Graphics g, Font font)
-            {
-                FontFamily family = font.FontFamily;
-                float em = family.GetEmHeight(font.Style);
-                if (em <= 0f) em = 1f;
-                return (int)Math.Round(family.GetCellAscent(font.Style) / em * font.SizeInPoints * g.DpiY / 72f);
-            }
-
-            private static int DescentPx(Graphics g, Font font)
-            {
-                FontFamily family = font.FontFamily;
-                float em = family.GetEmHeight(font.Style);
-                if (em <= 0f) em = 1f;
-                return (int)Math.Round(family.GetCellDescent(font.Style) / em * font.SizeInPoints * g.DpiY / 72f);
-            }
-
-            // 让该字体的行框在 [top, top+height] 内垂直居中，返回此时基线所在的 y
-            private static int BaselineForCenteredLine(Graphics g, Font font, int top, int height)
-            {
-                int ascent = AscentPx(g, font);
-                int line = ascent + DescentPx(g, font);
-                return top + (height - line) / 2 + ascent;
-            }
-
-            private static void DrawOnBaseline(Graphics g, string text, Font font, int x, int width, int baselineY, Color color, TextFormatFlags horizontal)
-            {
-                int ascent = AscentPx(g, font);
-                int descent = DescentPx(g, font);
-                Rectangle rect = new Rectangle(x, baselineY - ascent, width, ascent + descent + TrayContext.S(4));
-                TextRenderer.DrawText(g, text, font, rect, color,
-                    horizontal | TextFormatFlags.Top | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-            }
-
-            private enum RowGlyph { Power, Refresh, Sliders, LogOut, Gear, ArrowLeft }
-
-            // 开关绘制：供自启动行与设置页复用
-            private static void DrawToggle(Graphics g, int x, int y, bool on)
-            {
-                int trackW = TrayContext.S(42), trackH = TrayContext.S(24);
-                Rectangle track = new Rectangle(x, y, trackW, trackH);
-                using (GraphicsPath path = TrayContext.RoundedRect(track, trackH / 2f))
-                using (SolidBrush b = new SolidBrush(on ? UiColors.Normal : Track)) g.FillPath(b, path);
-                int knob = trackH - TrayContext.S(6);
-                int knobX = on ? track.Right - knob - TrayContext.S(3) : track.X + TrayContext.S(3);
-                using (SolidBrush shadow = new SolidBrush(Color.FromArgb(36, 20, 30, 50)))
-                    g.FillEllipse(shadow, knobX, track.Y + TrayContext.S(4), knob, knob);
-                using (SolidBrush b = new SolidBrush(Color.White))
-                    g.FillEllipse(b, knobX, track.Y + TrayContext.S(3), knob, knob);
-            }
-
-            // 动作图标：Lucide 风格，统一 16×16 设计网格、1.4 线宽、圆角端点
-            private static void DrawRowGlyph(Graphics g, Rectangle slot, RowGlyph kind, Color color)
-            {
-                float size = TrayContext.S(16f);
-                float left = slot.X + (slot.Width - size) / 2f;
-                float top = slot.Y + (slot.Height - size) / 2f;
-                GraphicsState state = g.Save();
-                g.TranslateTransform(left, top);
-                g.ScaleTransform(size / 16f, size / 16f);
-                using (Pen pen = new Pen(color, 1.7f))
-                {
-                    pen.StartCap = LineCap.Round;
-                    pen.EndCap = LineCap.Round;
-                    pen.LineJoin = LineJoin.Round;
-                    if (kind == RowGlyph.Power)
-                    {
-                        g.DrawLine(pen, 8f, 2f, 8f, 7.2f);
-                        g.DrawArc(pen, 3.4f, 4.1f, 9.2f, 9.2f, 300f, 300f);
-                    }
-                    else if (kind == RowGlyph.Refresh)
-                    {
-                        g.DrawArc(pen, 2f, 2f, 12f, 12f, 180f, 156f);
-                        g.DrawLines(pen, new PointF[] { new PointF(14f, 2f), new PointF(14f, 5.33f), new PointF(10.67f, 5.33f) });
-                        g.DrawArc(pen, 2f, 2f, 12f, 12f, 0f, 156f);
-                        g.DrawLines(pen, new PointF[] { new PointF(5.33f, 14f), new PointF(2f, 14f), new PointF(2f, 10.67f) });
-                    }
-                    else if (kind == RowGlyph.Sliders)
-                    {
-                        g.DrawLine(pen, 14f, 2.67f, 9.33f, 2.67f);
-                        g.DrawLine(pen, 6.67f, 2.67f, 2f, 2.67f);
-                        g.DrawLine(pen, 9.33f, 1.33f, 9.33f, 4f);
-                        g.DrawLine(pen, 14f, 8f, 8f, 8f);
-                        g.DrawLine(pen, 5.33f, 8f, 2f, 8f);
-                        g.DrawLine(pen, 5.33f, 6.67f, 5.33f, 9.33f);
-                        g.DrawLine(pen, 14f, 13.33f, 10.67f, 13.33f);
-                        g.DrawLine(pen, 8f, 13.33f, 2f, 13.33f);
-                        g.DrawLine(pen, 10.67f, 12f, 10.67f, 14.67f);
-                    }
-                    else if (kind == RowGlyph.LogOut)
-                    {
-                        using (GraphicsPath door = new GraphicsPath())
-                        {
-                            door.AddLine(6f, 14f, 3.33f, 14f);
-                            door.AddArc(2f, 11.33f, 2.67f, 2.67f, 90f, 90f);
-                            door.AddLine(2f, 12.67f, 2f, 3.33f);
-                            door.AddArc(2f, 2f, 2.67f, 2.67f, 180f, 90f);
-                            door.AddLine(3.33f, 2f, 6f, 2f);
-                            g.DrawPath(pen, door);
-                        }
-                        g.DrawLines(pen, new PointF[] { new PointF(10.67f, 11.33f), new PointF(14f, 8f), new PointF(10.67f, 4.67f) });
-                        g.DrawLine(pen, 14f, 8f, 6f, 8f);
-                    }
-                    else if (kind == RowGlyph.ArrowLeft)
-                    {
-                        g.DrawLine(pen, 2.67f, 8f, 13.33f, 8f);
-                        g.DrawLines(pen, new PointF[] { new PointF(6.67f, 4f), new PointF(2.67f, 8f), new PointF(6.67f, 12f) });
-                    }
-                    else
-                    {
-                        // 齿轮与其它图标同一 16 网格：圆半径 3.6、齿到 5.6，整体跨度约 12，和刷新/电源选项一致
-                        g.DrawEllipse(pen, 4.4f, 4.4f, 7.2f, 7.2f);
-                        g.DrawLine(pen, 11.4f, 8f, 13.6f, 8f);
-                        g.DrawLine(pen, 4.6f, 8f, 2.4f, 8f);
-                        g.DrawLine(pen, 9.7f, 5.06f, 10.8f, 3.15f);
-                        g.DrawLine(pen, 6.3f, 5.06f, 5.2f, 3.15f);
-                        g.DrawLine(pen, 6.3f, 10.94f, 5.2f, 12.85f);
-                        g.DrawLine(pen, 9.7f, 10.94f, 10.8f, 12.85f);
-                    }
-                }
-                g.Restore(state);
-            }
-
-            private sealed class PopupSectionLabel : Control
-            {
-                public PopupSectionLabel(string text)
-                {
-                    Text = text;
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Font = FontSection;
-                }
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    TextRenderer.DrawText(e.Graphics, Text, FontSection, ClientRectangle, TextSub,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-                }
-            }
-
-            // 头部卡片：应用图标 + 标题 + 当前模式
-            private sealed class PopupHeader : Control
-            {
-                private readonly string subtitle;
-                private readonly int rank;
-                private readonly Bitmap icon;
-
-                public PopupHeader(string subtitle, int rank)
-                {
-                    this.subtitle = subtitle;
-                    this.rank = rank;
-                    icon = TrayContext.RenderIconBitmap(rank, Math.Max(16, TrayContext.S(42)));
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Font = FontName;
-                }
-
-                protected override void Dispose(bool disposing)
-                {
-                    if (disposing && icon != null) icon.Dispose();
-                    base.Dispose(disposing);
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    PaintCard(g, new RectangleF(0, 0, Width, Height), TrayContext.S(15f), Card, CardBorder);
-
-                    int d = TrayContext.S(42), left = TrayContext.S(13), top = (Height - d) / 2;
-                    g.DrawImage(icon, new Rectangle(left, top, d, d));
-
-                    int textX = left + d + TrayContext.S(12);
-                    int textW = Width - textX - TrayContext.S(104);
-                    DrawOnBaseline(g, "PowerHUB", FontBrand, textX, textW,
-                        BaselineForCenteredLine(g, FontBrand, TrayContext.S(11), TrayContext.S(23)), TextMain, TextFormatFlags.Left);
-
-                    int dotD = TrayContext.S(6), subY = TrayContext.S(35);
-                    using (SolidBrush b = new SolidBrush(Accent(rank)))
-                        g.FillEllipse(b, textX, subY + (TrayContext.S(18) - dotD) / 2, dotD, dotD);
-                    TextRenderer.DrawText(g, subtitle, FontCaption,
-                        new Rectangle(textX + dotD + TrayContext.S(6), subY, textW - dotD - TrayContext.S(6), TrayContext.S(18)), TextSub,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-                }
-            }
-
-            // 主题胶囊：点击在 跟随系统 / 浅色 / 深色 之间轮换
-            private sealed class PopupChipButton : Control
-            {
-                private bool hovered;
-
-                public PopupChipButton(string text)
-                {
-                    Text = text;
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Card; // 胶囊叠在头部卡片上，底色必须与卡片一致，否则矩形底会在圆角外露出来
-                    Cursor = Cursors.Hand;
-                    Font = FontChip;
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    PaintCard(g, new RectangleF(0, 0, Width, Height), Height / 2f,
-                        hovered ? UiColors.Hover : Track, CardBorder);
-                    TextRenderer.DrawText(g, Text, FontChip, ClientRectangle, hovered ? TextMain : TextSub,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-                }
-
-                protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
-                protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
-            }
-
-            // 电源模式磁贴：多列时竖排（图标在上），计划过多时退化为单列横排
-            private sealed class PopupPlanTile : Control
-            {
-                private readonly string name;
-                private readonly int rank;
-                private readonly bool active;
-                private readonly bool wide;
-                private bool hovered;
-
-                public PopupPlanTile(string name, int rank, bool active, bool wide)
-                {
-                    this.name = name;
-                    this.rank = rank;
-                    this.active = active;
-                    this.wide = wide;
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Cursor = Cursors.Hand;
-                    Font = FontName;
-                    AccessibleName = name;
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-
-                    RectangleF rect = new RectangleF(0, 0, Width, Height);
-                    float radius = TrayContext.S(13f);
-                    Color accent = Accent(rank);
-                    if (active)
-                    {
-                        using (GraphicsPath path = TrayContext.RoundedRect(rect, radius))
-                        using (LinearGradientBrush brush = new LinearGradientBrush(rect, AccentLight(rank), accent, 90f))
-                            g.FillPath(brush, path);
-                    }
-                    else
-                    {
-                        PaintCard(g, rect, radius, hovered ? UiColors.Hover : Card, CardBorder);
-                    }
-
-                    Color ink = active ? Color.White : TextMain;
-                    Color chipFill = active ? Color.FromArgb(238, 255, 255, 255) : Tint(rank);
-                    Color chipInk = accent;
-
-                    if (wide)
-                    {
-                        int d = TrayContext.S(30), left = TrayContext.S(12), top = (Height - d) / 2;
-                        Rectangle chip = new Rectangle(left, top, d, d);
-                        using (SolidBrush b = new SolidBrush(chipFill)) g.FillEllipse(b, chip);
-                        DrawBolt(g, chip, chipInk);
-                        TextRenderer.DrawText(g, name, FontName,
-                            new Rectangle(left + d + TrayContext.S(12), 0, Width - left - d - TrayContext.S(52), Height), ink,
-                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-                        if (active) DrawCheck(g, new Rectangle(Width - TrayContext.S(30), (Height - TrayContext.S(18)) / 2, TrayContext.S(18), TrayContext.S(18)), Color.White);
-                        return;
-                    }
-
-                    int size = TrayContext.S(32);
-                    Rectangle iconRect = new Rectangle((Width - size) / 2, TrayContext.S(13), size, size);
-                    using (SolidBrush b = new SolidBrush(chipFill)) g.FillEllipse(b, iconRect);
-                    DrawBolt(g, iconRect, chipInk);
-                    TextRenderer.DrawText(g, name, FontName,
-                        new Rectangle(TrayContext.S(6), TrayContext.S(48), Width - TrayContext.S(12), TrayContext.S(20)), ink,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-                }
-
-                private static void DrawBolt(Graphics g, Rectangle slot, Color color)
-                {
-                    using (GraphicsPath bolt = TrayContext.BoltPath(slot.X + slot.Width / 2f, slot.Y + slot.Height / 2f, TrayContext.S(1.35f)))
-                    {
-                        using (SolidBrush fill = new SolidBrush(color)) g.FillPath(fill, bolt);
-                        using (Pen rounder = new Pen(color, TrayContext.S(2.1f)) { LineJoin = LineJoin.Round })
-                            g.DrawPath(rounder, bolt);
-                    }
-                }
-
-                private static void DrawCheck(Graphics g, Rectangle slot, Color color)
-                {
-                    using (Pen pen = new Pen(color, TrayContext.S(1.8f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                    {
-                        g.DrawLines(pen, new PointF[]
-                        {
-                            new PointF(slot.X + slot.Width * 0.22f, slot.Y + slot.Height * 0.54f),
-                            new PointF(slot.X + slot.Width * 0.42f, slot.Y + slot.Height * 0.74f),
-                            new PointF(slot.X + slot.Width * 0.78f, slot.Y + slot.Height * 0.30f)
-                        });
-                    }
-                }
-
-                protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
-                protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
-            }
-
-            // 设备卡片：图标 + 名称 + 状态说明 + 百分比 + 底部电量条
-            private sealed class PopupDeviceRow : Control
-            {
-                private BatteryReading reading;
-                private readonly string key;
-                private readonly System.Windows.Forms.Timer animTimer;
-                private float displayedPercent;
-                private float targetPercent;
-
-                public string Key { get { return key; } }
-
-                public PopupDeviceRow(BatteryReading reading)
-                {
-                    this.reading = reading;
-                    key = reading.DeviceId;
-                    displayedPercent = targetPercent = ValueOf(reading);
-                    animTimer = new System.Windows.Forms.Timer();
-                    animTimer.Interval = 16;
-                    animTimer.Tick += delegate { StepAnimation(); };
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Font = FontName;
-                    AccessibleName = reading.DeviceName;
-                }
-
-                private static float ValueOf(BatteryReading r)
-                {
-                    if (!r.BatteryPercent.HasValue) return 0f;
-                    return Math.Max(0f, Math.Min(100f, r.BatteryPercent.Value));
-                }
-
-                public void SetReading(BatteryReading r)
-                {
-                    reading = r;
-                    AccessibleName = r.DeviceName;
-                    float value = ValueOf(r);
-                    if (Math.Abs(value - targetPercent) > 0.01f)
-                    {
-                        targetPercent = value;
-                        if (!animTimer.Enabled) animTimer.Start();
-                    }
-                    else
-                    {
-                        targetPercent = value;
-                        displayedPercent = value;
-                    }
-                    Invalidate();
-                }
-
-                // 电量变化时条宽缓动过去，百分比数字立即更新
-                private void StepAnimation()
-                {
-                    float delta = targetPercent - displayedPercent;
-                    if (Math.Abs(delta) < 0.4f)
-                    {
-                        displayedPercent = targetPercent;
-                        animTimer.Stop();
-                    }
-                    else
-                    {
-                        displayedPercent += delta * 0.22f;
-                    }
-                    Invalidate();
-                }
-
-                protected override void Dispose(bool disposing)
-                {
-                    if (disposing)
-                    {
-                        animTimer.Stop();
-                        animTimer.Dispose();
-                    }
-                    base.Dispose(disposing);
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    PaintCard(g, new RectangleF(0, 0, Width, Height), TrayContext.S(15f), Card, CardBorder);
-
-                    int shown = reading.BatteryPercent.HasValue ? reading.BatteryPercent.Value : -1;
-                    bool stale = !reading.IsFresh && shown >= 0;
-                    Color stateColor = StatusColor(shown);
-                    Color valueColor = shown < 0 || stale ? TextSub : stateColor;
-
-                    int d = TrayContext.S(40), left = TrayContext.S(16), top = TrayContext.S(14);
-                    Color tint, accent;
-                    DevicePalette(reading.DeviceType, out tint, out accent);
-                    using (GraphicsPath path = TrayContext.RoundedRect(new RectangleF(left, top, d, d), TrayContext.S(12f)))
-                    using (SolidBrush b = new SolidBrush(tint)) g.FillPath(b, path);
-                    DrawDeviceGlyph(g, new Rectangle(left, top, d, d), reading.DeviceType, accent);
-
-                    int tx = left + d + TrayContext.S(13);
-                    int pctW = TrayContext.S(66);
-                    int textW = Width - tx - pctW - TrayContext.S(12);
-                    // 名称与百分比按基线对齐：Poppins 行高约 1.4em，用行框居中会让大字号数字偏下甚至被裁
-                    int baselineY = BaselineForCenteredLine(g, FontName, TrayContext.S(9), TrayContext.S(24));
-                    DrawOnBaseline(g, reading.DeviceName, FontName, tx, textW, baselineY, TextMain, TextFormatFlags.Left);
-                    DrawOnBaseline(g, shown >= 0 ? shown + "%" : "—", FontPercent,
-                        Width - pctW - TrayContext.S(14), pctW, baselineY, valueColor, TextFormatFlags.Right);
-                    TextRenderer.DrawText(g, Describe(reading), FontCaption,
-                        new Rectangle(tx, TrayContext.S(34), textW, TrayContext.S(18)), valueColor,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-
-                    float barH = TrayContext.S(6f);
-                    RectangleF trackRect = new RectangleF(left, Height - TrayContext.S(14) - barH, Width - left * 2, barH);
-                    using (GraphicsPath path = TrayContext.RoundedRect(trackRect, barH / 2f))
-                    using (SolidBrush b = new SolidBrush(Track)) g.FillPath(b, path);
-                    if (displayedPercent > 0f)
-                    {
-                        float fillW = trackRect.Width * displayedPercent / 100f;
-                        if (fillW < barH) fillW = barH;
-                        RectangleF fillRect = new RectangleF(trackRect.X, trackRect.Y, Math.Min(trackRect.Width, fillW), barH);
-                        Color fillColor = stale ? (ThemeManager.IsDark ? Color.FromArgb(104, 112, 128) : Color.FromArgb(176, 184, 198)) : stateColor;
-                        using (GraphicsPath path = TrayContext.RoundedRect(fillRect, barH / 2f))
-                        using (SolidBrush b = new SolidBrush(fillColor)) g.FillPath(b, path);
-                    }
-                }
-
-                private Color StatusColor(int shown)
-                {
-                    if (reading.Status == DeviceStatus.Charging) return ChargingColor;
-                    if (reading.Status == DeviceStatus.Unreachable) return UiColors.Warning;
-                    if (reading.Status == DeviceStatus.Asleep || reading.Status == DeviceStatus.PoweredOff ||
-                        reading.Status == DeviceStatus.Disconnected || reading.Status == DeviceStatus.DongleMissing) return TextSub;
-                    if (shown >= 0 && shown <= 20) return LowColor;
-                    return UiColors.Normal;
-                }
-
-                private string Describe(BatteryReading r)
-                {
-                    if (r.Status == DeviceStatus.Asleep) return "已休眠 · 上次读数 " + r.LastUpdated.ToString("HH:mm");
-                    if (r.Status == DeviceStatus.PoweredOff) return "设备已关机";
-                    if (r.Status == DeviceStatus.Disconnected) return "设备已断开";
-                    if (r.Status == DeviceStatus.DongleMissing) return "接收器已拔出";
-                    if (r.Status == DeviceStatus.Unreachable) return string.IsNullOrEmpty(r.ErrorMessage) ? "读取异常" : r.ErrorMessage;
-                    string via = ConnectionText(r.Connection);
-                    if (r.Status == DeviceStatus.Full) return "已充满 · " + via;
-                    if (r.Status == DeviceStatus.Charging) return "充电中 · " + via;
-                    return via;
-                }
-
-                private static string ConnectionText(ConnectionType connection)
-                {
-                    if (connection == ConnectionType.UsbCable) return "USB 有线";
-                    if (connection == ConnectionType.Bluetooth) return "蓝牙";
-                    if (connection == ConnectionType.Wireless24GHz) return "2.4GHz 无线";
-                    return "连接方式未知";
-                }
-
-                private static void DevicePalette(DeviceKind kind, out Color tint, out Color accent)
-                {
-                    Color baseColor;
-                    if (kind == DeviceKind.Headset) baseColor = Color.FromArgb(94, 92, 230);
-                    else if (kind == DeviceKind.Keyboard) baseColor = Color.FromArgb(230, 145, 40);
-                    else if (kind == DeviceKind.Controller) baseColor = Color.FromArgb(0, 150, 136);
-                    else baseColor = Color.FromArgb(0, 122, 255);
-
-                    if (ThemeManager.IsDark)
-                    {
-                        accent = Mix(baseColor, Color.White, 0.34f);
-                        tint = Mix(baseColor, Color.FromArgb(40, 44, 54), 0.74f);
-                    }
-                    else
-                    {
-                        accent = baseColor;
-                        tint = Mix(baseColor, Color.White, 0.86f);
-                    }
-                }
-
-                // Lucide 风格线稿：16×16 设计网格、1.4 线宽
-                internal static void DrawDeviceGlyph(Graphics g, Rectangle slot, DeviceKind kind, Color color)
-                {
-                    float size = TrayContext.S(18f);
-                    float left = slot.X + (slot.Width - size) / 2f;
-                    float top = slot.Y + (slot.Height - size) / 2f;
-                    GraphicsState state = g.Save();
-                    g.TranslateTransform(left, top);
-                    g.ScaleTransform(size / 16f, size / 16f);
-                    using (Pen pen = new Pen(color, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                    {
-                        if (kind == DeviceKind.Headset)
-                        {
-                            g.DrawArc(pen, 3.2f, 2.8f, 9.6f, 9.6f, 180f, 180f);
-                            using (GraphicsPath cup = TrayContext.RoundedRect(new RectangleF(2.2f, 8.2f, 2.8f, 5.0f), 1.3f)) g.DrawPath(pen, cup);
-                            using (GraphicsPath cup = TrayContext.RoundedRect(new RectangleF(11f, 8.2f, 2.8f, 5.0f), 1.3f)) g.DrawPath(pen, cup);
-                        }
-                        else if (kind == DeviceKind.Keyboard)
-                        {
-                            using (GraphicsPath body = TrayContext.RoundedRect(new RectangleF(1.8f, 4.2f, 12.4f, 7.6f), 1.8f)) g.DrawPath(pen, body);
-                            g.DrawLine(pen, 4.2f, 7f, 11.8f, 7f);
-                            g.DrawLine(pen, 4.2f, 9.4f, 8.8f, 9.4f);
-                        }
-                        else if (kind == DeviceKind.Controller)
-                        {
-                            using (GraphicsPath body = TrayContext.RoundedRect(new RectangleF(1.8f, 5.0f, 12.4f, 6.4f), 3.0f)) g.DrawPath(pen, body);
-                            g.DrawArc(pen, 3.0f, 6.2f, 2.2f, 2.2f, 0f, 360f);
-                            g.DrawArc(pen, 10.8f, 6.2f, 2.2f, 2.2f, 0f, 360f);
-                        }
-                        else
-                        {
-                            using (GraphicsPath body = TrayContext.RoundedRect(new RectangleF(4.4f, 1.8f, 7.2f, 12.4f), 3.2f)) g.DrawPath(pen, body);
-                            g.DrawLine(pen, 8f, 2.6f, 8f, 6.4f);
-                        }
-                    }
-                    g.Restore(state);
-                }
-            }
-
-            // 开机自启动卡片
-            private sealed class AutoStartRow : Control
-            {
-                private readonly bool enabled;
-                private bool hovered;
-
-                public AutoStartRow(bool enabled)
-                {
-                    this.enabled = enabled;
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Cursor = Cursors.Hand;
-                    Font = FontName;
-                    AccessibleName = "开机自动启动";
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    PaintCard(g, new RectangleF(0, 0, Width, Height), TrayContext.S(15f), hovered ? UiColors.Hover : Card, CardBorder);
-
-                    DrawRowGlyph(g, new Rectangle(TrayContext.S(14), 0, TrayContext.S(20), Height), RowGlyph.Power, TextMain);
-                    TextRenderer.DrawText(g, "开机自动启动", FontName,
-                        new Rectangle(TrayContext.S(46), 0, Width - TrayContext.S(120), Height), TextMain,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-
-                    DrawToggle(g, Width - TrayContext.S(16) - TrayContext.S(42), (Height - TrayContext.S(24)) / 2, enabled);
-                }
-
-                protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
-                protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
-            }
-
-            // 设置页通用：标题 + 说明
-            private static void DrawRowText(Graphics g, string title, string caption, int left, int width)
-            {
-                int baselineY = BaselineForCenteredLine(g, FontName, TrayContext.S(8), TrayContext.S(22));
-                DrawOnBaseline(g, title, FontName, left, width, baselineY, TextMain, TextFormatFlags.Left);
-                if (!string.IsNullOrEmpty(caption))
-                    TextRenderer.DrawText(g, caption, FontCaption,
-                        new Rectangle(left, TrayContext.S(30), width, TrayContext.S(18)), TextSub,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-            }
-
-            private sealed class PopupToggleRow : Control
-            {
-                private readonly string title;
-                private readonly string caption;
-                private bool state;
-                private readonly Action<bool> onChanged;
-                private bool hovered;
-
-                public PopupToggleRow(string title, string caption, bool state, Action<bool> onChanged)
-                {
-                    this.title = title;
-                    this.caption = caption;
-                    this.state = state;
-                    this.onChanged = onChanged;
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Cursor = Cursors.Hand;
-                    Font = FontName;
-                    AccessibleName = title;
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    PaintCard(g, new RectangleF(0, 0, Width, Height), TrayContext.S(15f), hovered ? UiColors.Hover : Card, CardBorder);
-                    int left = TrayContext.S(16);
-                    DrawRowText(g, title, caption, left, Width - left * 2 - TrayContext.S(56));
-                    DrawToggle(g, Width - TrayContext.S(16) - TrayContext.S(42), (Height - TrayContext.S(24)) / 2, state);
-                }
-
-                protected override void OnClick(EventArgs e)
-                {
-                    state = !state;
-                    Invalidate();
-                    if (onChanged != null) onChanged(state); // 回调可能重建面板，放在 Invalidate 之后
-                    base.OnClick(e);
-                }
-
-                protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
-                protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
-            }
-
-            private sealed class PopupStepperRow : Control
-            {
-                private readonly string title;
-                private readonly string caption;
-                private string valueText;
-                private readonly Action<int> onStep;
-                private int hoverZone;
-
-                public PopupStepperRow(string title, string caption, string valueText, Action<int> onStep)
-                {
-                    this.title = title;
-                    this.caption = caption;
-                    this.valueText = valueText;
-                    this.onStep = onStep;
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Cursor = Cursors.Hand;
-                    Font = FontName;
-                    AccessibleName = title;
-                }
-
-                public void SetValueText(string text)
-                {
-                    valueText = text;
-                    Invalidate();
-                }
-
-                private int StepSize { get { return TrayContext.S(26); } }
-
-                private Rectangle MinusRect()
-                {
-                    return new Rectangle(Width - TrayContext.S(16) - StepSize * 2 - TrayContext.S(64),
-                        (Height - StepSize) / 2, StepSize, StepSize);
-                }
-
-                private Rectangle PlusRect()
-                {
-                    return new Rectangle(Width - TrayContext.S(16) - StepSize,
-                        (Height - StepSize) / 2, StepSize, StepSize);
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    PaintCard(g, new RectangleF(0, 0, Width, Height), TrayContext.S(15f), hoverZone != 0 ? UiColors.Hover : Card, CardBorder);
-                    int left = TrayContext.S(16);
-                    DrawRowText(g, title, caption, left, Width - left * 2 - (StepSize * 2 + TrayContext.S(64)) - TrayContext.S(12));
-
-                    DrawStepButton(g, MinusRect(), hoverZone == 1, true);
-                    DrawStepButton(g, PlusRect(), hoverZone == 2, false);
-                    TextRenderer.DrawText(g, valueText, FontName,
-                        new Rectangle(MinusRect().Right, 0, TrayContext.S(64), Height), TextMain,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-                }
-
-                private static void DrawStepButton(Graphics g, Rectangle r, bool hovered, bool minus)
-                {
-                    using (GraphicsPath path = TrayContext.RoundedRect(r, TrayContext.S(8f)))
-                    using (SolidBrush b = new SolidBrush(hovered ? UiColors.Hover : Track)) g.FillPath(b, path);
-                    using (Pen pen = new Pen(TextMain, 1.7f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                    {
-                        int cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
-                        int d = TrayContext.S(5);
-                        g.DrawLine(pen, cx - d, cy, cx + d, cy);
-                        if (!minus) g.DrawLine(pen, cx, cy - d, cx, cy + d);
-                    }
-                }
-
-                protected override void OnMouseDown(MouseEventArgs e)
-                {
-                    base.OnMouseDown(e);
-                    int zone = MinusRect().Contains(e.Location) ? 1 : PlusRect().Contains(e.Location) ? 2 : 0;
-                    if (zone == 0) return;
-                    Invalidate();
-                    if (onStep != null) onStep(zone == 1 ? -1 : 1); // 回调可能重建面板
-                }
-
-                protected override void OnMouseMove(MouseEventArgs e)
-                {
-                    base.OnMouseMove(e);
-                    int zone = MinusRect().Contains(e.Location) ? 1 : PlusRect().Contains(e.Location) ? 2 : 0;
-                    if (zone != hoverZone) { hoverZone = zone; Invalidate(); }
-                }
-
-                protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hoverZone = 0; Invalidate(); }
-            }
-
-            private sealed class PopupSegmentRow : Control
-            {
-                private readonly string title;
-                private readonly string[] options;
-                private int index;
-                private readonly Action<int> onSelect;
-                private int hoverIndex = -1;
-
-                public PopupSegmentRow(string title, string[] options, int index, Action<int> onSelect)
-                {
-                    this.title = title;
-                    this.options = options;
-                    this.index = index;
-                    this.onSelect = onSelect;
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Cursor = Cursors.Hand;
-                    Font = FontName;
-                    AccessibleName = title;
-                }
-
-                private Rectangle[] SegmentRects()
-                {
-                    Rectangle[] rects = new Rectangle[options.Length];
-                    int h = TrayContext.S(26);
-                    int x = Width - TrayContext.S(16);
-                    for (int i = options.Length - 1; i >= 0; i--)
-                    {
-                        int w = TextRenderer.MeasureText(options[i], FontChip).Width + TrayContext.S(20);
-                        x -= w;
-                        rects[i] = new Rectangle(x, (Height - h) / 2, w, h);
-                        x -= TrayContext.S(6);
-                    }
-                    return rects;
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    PaintCard(g, new RectangleF(0, 0, Width, Height), TrayContext.S(15f), Card, CardBorder);
-                    int left = TrayContext.S(16);
-                    Rectangle[] rects = SegmentRects();
-                    DrawRowText(g, title, null, left, rects[0].X - left - TrayContext.S(12));
-
-                    for (int i = 0; i < options.Length; i++)
-                    {
-                        bool selected = i == index;
-                        Color fill = selected ? UiColors.Brand : (hoverIndex == i ? UiColors.Hover : Track);
-                        Color ink = selected ? Color.White : (hoverIndex == i ? TextMain : TextSub);
-                        using (GraphicsPath path = TrayContext.RoundedRect(rects[i], rects[i].Height / 2f))
-                        using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, path);
-                        if (!selected)
-                        {
-                            using (Pen pen = new Pen(CardBorder, 1f))
-                            using (GraphicsPath path = TrayContext.RoundedRect(rects[i], rects[i].Height / 2f)) g.DrawPath(pen, path);
-                        }
-                        TextRenderer.DrawText(g, options[i], FontChip, rects[i], ink,
-                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-                    }
-                }
-
-                protected override void OnMouseDown(MouseEventArgs e)
-                {
-                    base.OnMouseDown(e);
-                    Rectangle[] rects = SegmentRects();
-                    for (int i = 0; i < rects.Length; i++)
-                    {
-                        if (!rects[i].Contains(e.Location)) continue;
-                        index = i;
-                        Invalidate();
-                        if (onSelect != null) onSelect(i); // 回调可能重建面板
-                        return;
-                    }
-                }
-
-                protected override void OnMouseMove(MouseEventArgs e)
-                {
-                    base.OnMouseMove(e);
-                    Rectangle[] rects = SegmentRects();
-                    int hover = -1;
-                    for (int i = 0; i < rects.Length; i++) if (rects[i].Contains(e.Location)) hover = i;
-                    if (hover != hoverIndex) { hoverIndex = hover; Invalidate(); }
-                }
-
-                protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hoverIndex = -1; Invalidate(); }
-            }
-
-            // 底部工具条按钮：图标 + 文字居中；文字为空时只画图标（如设置齿轮）
-            private sealed class PopupFooterButton : Control
-            {
-                private readonly RowGlyph glyph;
-                private readonly bool danger;
-                private bool hovered;
-
-                public PopupFooterButton(string text, RowGlyph glyph, bool danger)
-                {
-                    Text = text;
-                    this.glyph = glyph;
-                    this.danger = danger;
-                    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                           ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                    BackColor = Bg;
-                    Cursor = Cursors.Hand;
-                    Font = FontName;
-                    AccessibleName = text;
-                }
-
-                protected override void OnPaint(PaintEventArgs e)
-                {
-                    base.OnPaint(e);
-                    Graphics g = e.Graphics;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-
-                    Color fill = hovered ? (danger ? DangerFill() : UiColors.Hover) : Card;
-                    Color border = CardBorder;
-                    PaintCard(g, new RectangleF(0, 0, Width, Height), TrayContext.S(12f), fill, border);
-
-                    Color ink = danger ? DangerInk() : TextMain;
-                    Size textSize = string.IsNullOrEmpty(Text) ? Size.Empty : TextRenderer.MeasureText(Text, FontName);
-                    int iconSize = TrayContext.S(16);
-                    int gap = TrayContext.S(8);
-                    int total = iconSize + (textSize.Width > 0 ? gap + textSize.Width : 0);
-                    int startX = Math.Max(TrayContext.S(6), (Width - total) / 2);
-                    DrawRowGlyph(g, new Rectangle(startX, 0, iconSize, Height), glyph, ink);
-                    if (textSize.Width > 0)
-                    {
-                        TextRenderer.DrawText(g, Text, FontName,
-                            new Rectangle(startX + iconSize + gap, 0, textSize.Width + TrayContext.S(4), Height), ink,
-                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-                    }
-                }
-
-                protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
-                protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
-            }
+            if (iconCache[rank] == null) iconCache[rank] = AppIcons.CreateTrayIcon(rank);
+            if (!ReferenceEquals(tray.Icon, iconCache[rank])) tray.Icon = iconCache[rank];
         }
 
 #if POWERHUB_PREVIEW
+        // 预览模式：/preview <png> <theme> <mode>，mode 用 "+" 组合下列开关：
+        //   settings      截设置页
+        //   language:zh|en  预览时覆盖界面语言（不写入配置）
+        //   demo[:N]      用演示设备数据渲染各种电量状态（不依赖真实硬件，也不启动设备监控）；":N" 限定设备数
+        //   plans[:N]     用演示电源计划代替真实计划（默认 3 档），":N" 指定计划数；active:N 指定初始激活项（默认第 2 个）
+        //   maxh:NNN      模拟较小的屏幕：面板高度上限 NNN（设计像素）
+        //   anchor        把面板底边放到工作区底部上方，模拟任务栏在下方的常见布局，并把越界情况写进 <png>.txt
+        //   monitor-off   截图时按“电量监控已关闭”渲染设置页（只改内存里的配置，不写 INI）
+        //   alert-off     同上，按“低电量提醒已关闭”渲染
+        //   scroll:V      截图前把主列表（设备优先）滚到 V 像素或 max；scrollp:V 滚电源模式列表
+        //   wheel:N       向设备列表发 N 格真实的滚轮消息（负数向上）；wheelp:N 同理发给电源模式列表
+        //   drag:WHICH:N  在设备列表（或 plans 里的 WHICH）的滑块上拖动 N 像素
+        //   keys:a,b,c    依次走 ProcessCmdKey：pgdn / pgup / down / up
+        //   activate:N    模拟外部把第 N 个计划设为激活，检查磁贴与标题是否原地更新
+        //   esc           进程内直接调用面板的 Esc 键处理，结果写进 <png>.esc.txt（不向前台窗口发按键）
+        //   anim          追加截电量条缓动的中间帧（需要真实设备）
+        // 布局度量写进 <png>.layout.txt；交互类开关的结果写进 <png>.report.txt
         internal void PreviewToFile(string file, string mode)
         {
-            System.Threading.Thread.Sleep(1800);
+            string language = PreviewFlagValue(mode, "language");
+            if (language != null)
+            {
+                cfg.Language = string.Equals(language, "en", StringComparison.OrdinalIgnoreCase) ? "en" : "zh";
+                UiText.SetLanguage(cfg.Language);
+            }
+            bool demo = HasPreviewFlag(mode, "demo");
+            if (demo)
+            {
+                // 停掉真实轮询，免得真实读数冲掉演示数据；配置保持原样，设置页里各开关才是真实状态
+                if (deviceManager != null)
+                {
+                    deviceManager.Dispose();
+                    deviceManager = null;
+                }
+                batteryReadings = SampleReadings(PreviewDeviceCount(mode));
+            }
+            if (HasPreviewFlag(mode, "plans"))
+            {
+                int planCount = Math.Max(1, PreviewIntFlag(mode, "plans", 3));
+                int active = PreviewIntFlag(mode, "active", planCount > 1 ? 1 : 0);
+                if (active < 0) active = 0;
+                if (active >= planCount) active = planCount - 1;
+                previewPlans = SamplePlans(planCount, active);
+                lastPlans = previewPlans;
+            }
+            int maxh = PreviewIntFlag(mode, "maxh", 0);
+            if (maxh > 0) PreviewMaxPopupHeight = UiKit.S(maxh);
+            if (HasPreviewFlag(mode, "monitor-off")) cfg.DeviceBatteryEnabled = false;
+            if (HasPreviewFlag(mode, "alert-off")) cfg.LowBatteryAlert = false;
+            if (!demo) System.Threading.Thread.Sleep(1800); // 等真实设备的第一轮轮询
             TogglePopupMenu();
             if (popupForm == null || popupForm.IsDisposed) Environment.Exit(1);
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            popupForm.Location = new Point(wa.Left + 120, wa.Top + 120);
-            for (int i = 0; i < 60; i++) // 泵消息直到淡入动画结束，否则截到半透明画面
-            {
-                Application.DoEvents();
-                System.Threading.Thread.Sleep(16);
-            }
-            if (string.Equals(mode, "settings", StringComparison.OrdinalIgnoreCase))
+            if (HasPreviewFlag(mode, "anchor"))
+                popupForm.Location = new Point(wa.Right - UiKit.S(240) - popupForm.Width, wa.Bottom - UiKit.S(32) - popupForm.Height);
+            else
+                popupForm.Location = new Point(wa.Left + 120, wa.Top + 120);
+            PumpMessages(60); // 泵消息直到淡入动画结束，否则截到半透明画面
+            if (HasPreviewFlag(mode, "settings"))
             {
                 popupForm.BuildSettingsView();
-                for (int i = 0; i < 20; i++)
-                {
-                    Application.DoEvents();
-                    System.Threading.Thread.Sleep(16);
-                }
+                PumpMessages(20);
             }
-            Capture(file);
-            if (string.Equals(mode, "anim", StringComparison.OrdinalIgnoreCase) && deviceManager != null)
+            // 交互类开关在截图前执行，截图反映操作后的状态
+            StringBuilder report = new StringBuilder();
+            string value = PreviewFlagValue(mode, "scroll");
+            if (value != null) report.AppendLine(popupForm.ExerciseScroll("devices", ParseScrollValue(value)));
+            value = PreviewFlagValue(mode, "scrollp");
+            if (value != null) report.AppendLine(popupForm.ExerciseScroll("plans", ParseScrollValue(value)));
+            value = PreviewFlagValue(mode, "wheel");
+            if (value != null) report.AppendLine(popupForm.ExerciseWheel("devices", int.Parse(value)));
+            value = PreviewFlagValue(mode, "wheelp");
+            if (value != null) report.AppendLine(popupForm.ExerciseWheel("plans", int.Parse(value)));
+            value = PreviewFlagValue(mode, "drag");
+            if (value != null)
+            {
+                int colon = value.IndexOf(':');
+                string which = colon > 0 ? value.Substring(0, colon) : "devices";
+                int travel = int.Parse(colon > 0 ? value.Substring(colon + 1) : value);
+                report.AppendLine("drag " + which + ": " + popupForm.ExerciseDrag(which, travel));
+            }
+            value = PreviewFlagValue(mode, "keys");
+            if (value != null) report.Append(popupForm.ExerciseKeys(value));
+            value = PreviewFlagValue(mode, "activate");
+            if (value != null) report.Append(popupForm.ExerciseActivate(int.Parse(value)));
+            File.WriteAllText(file + ".layout.txt", popupForm.DescribeLayout());
+            if (report.Length > 0) File.WriteAllText(file + ".report.txt", report.ToString());
+            Capture(file, wa);
+            if (HasPreviewFlag(mode, "esc")) File.WriteAllText(file + ".esc.txt", popupForm.ExerciseEscape());
+            if (HasPreviewFlag(mode, "stepper")) File.WriteAllText(file + ".stepper.txt", popupForm.ExerciseStepper());
+            if (HasPreviewFlag(mode, "anim") && deviceManager != null)
             {
                 List<BatteryReading> changed = deviceManager.Snapshot();
                 foreach (BatteryReading r in changed)
@@ -2346,28 +951,146 @@ namespace PowerHUB
                     if (r.BatteryPercent.HasValue) r.BatteryPercent = 85;
                 }
                 popupForm.UpdateDeviceReadings(changed);
-                for (int i = 0; i < 5; i++) // 截在缓动中途
-                {
-                    Application.DoEvents();
-                    System.Threading.Thread.Sleep(16);
-                }
-                Capture(file.Replace(".png", "") + "_anim.png");
-                for (int i = 0; i < 40; i++) // 等缓动结束
-                {
-                    Application.DoEvents();
-                    System.Threading.Thread.Sleep(16);
-                }
-                Capture(file.Replace(".png", "") + "_anim_end.png");
+                PumpMessages(5); // 截在缓动中途
+                Capture(file.Replace(".png", "") + "_anim.png", wa);
+                PumpMessages(40); // 等缓动结束
+                Capture(file.Replace(".png", "") + "_anim_end.png", wa);
             }
             Environment.Exit(0);
         }
 
-        private void Capture(string file)
+        // 预览用：把内存里的演示计划的激活项换成 index，再走一遍定时轮询的真实路径
+        internal void PreviewActivatePlan(int index)
         {
-            using (Bitmap bmp = new Bitmap(popupForm.Width, popupForm.Height))
+            if (previewPlans == null) return;
+            for (int i = 0; i < previewPlans.Count; i++) previewPlans[i].IsActive = (i == index);
+            RefreshIfChanged();
+        }
+
+        // mode 形如 "demo:1+anchor+settings"；flag 可带 ":N" 后缀
+        internal static bool HasPreviewFlag(string mode, string flag)
+        {
+            if (string.IsNullOrEmpty(mode)) return false;
+            foreach (string token in mode.Split('+'))
+            {
+                string item = token.Trim();
+                bool named = string.Equals(item, flag, StringComparison.OrdinalIgnoreCase);
+                if (!named && item.Length > flag.Length + 1 && item[flag.Length] == ':')
+                    named = string.Equals(item.Substring(0, flag.Length), flag, StringComparison.OrdinalIgnoreCase);
+                if (named) return true;
+            }
+            return false;
+        }
+
+        // mode 中 flag:value 的 value（不区分大小写）；没有该开关返回 null
+        private static string PreviewFlagValue(string mode, string flag)
+        {
+            if (string.IsNullOrEmpty(mode)) return null;
+            foreach (string token in mode.Split('+'))
+            {
+                string item = token.Trim();
+                if (item.Length > flag.Length + 1 && item[flag.Length] == ':' &&
+                    string.Equals(item.Substring(0, flag.Length), flag, StringComparison.OrdinalIgnoreCase))
+                    return item.Substring(flag.Length + 1);
+            }
+            return null;
+        }
+
+        private static int PreviewIntFlag(string mode, string flag, int fallback)
+        {
+            string value = PreviewFlagValue(mode, flag);
+            int parsed;
+            return value != null && int.TryParse(value, out parsed) ? parsed : fallback;
+        }
+
+        private static int ParseScrollValue(string value)
+        {
+            if (string.Equals(value, "max", StringComparison.OrdinalIgnoreCase)) return -1;
+            int parsed;
+            return int.TryParse(value, out parsed) ? parsed : 0;
+        }
+
+        private static int PreviewDeviceCount(string mode)
+        {
+            return Math.Max(1, PreviewIntFlag(mode, "demo", int.MaxValue));
+        }
+
+        // 演示用电源计划：按关键词分档（绿/蓝/红），超过 8 个时循环补名，用于多计划 / 单列布局与滚动
+        private static List<PlanInfo> SamplePlans(int count, int activeIndex)
+        {
+            string[] names = { "电影模式", "AI模式", "游戏模式", "平衡", "节能", "办公", "高性能", "极致性能" };
+            List<PlanInfo> list = new List<PlanInfo>();
+            for (int i = 0; i < count; i++)
+            {
+                PlanInfo p = new PlanInfo();
+                p.Guid = new Guid(0x1000 + i, 0, 0, new byte[8]);
+                p.Name = names[i % names.Length] + (i >= names.Length ? " " + (i / names.Length + 1) : "");
+                p.IsActive = i == activeIndex;
+                list.Add(p);
+            }
+            return list;
+        }
+
+        // 演示用读数：覆盖 正常 / 充电 / 低电量 / 休眠保留读数 / 接收器拔出，以及同型号重名
+        private static List<BatteryReading> SampleReadings(int count)
+        {
+            DateTime now = DateTime.Now;
+            BatteryReading[] all =
+            {
+                Sample("mouse", "MCHOSE A7 Pro", DeviceKind.Mouse, 83, DeviceStatus.Active, ConnectionType.Wireless24GHz, true, now),
+                Sample("headset", "ATK N9V2 ULTIMATE", DeviceKind.Headset, 42, DeviceStatus.Charging, ConnectionType.UsbCable, true, now),
+                Sample("keyboard", "Keychron Q1 Pro", DeviceKind.Keyboard, 15, DeviceStatus.Active, ConnectionType.Bluetooth, true, now),
+                Sample("pad", "Xbox Wireless Controller", DeviceKind.Controller, 60, DeviceStatus.Asleep, ConnectionType.Wireless24GHz, false, now.AddMinutes(-12)),
+                Sample("dongle", "MCHOSE A7 Pro #2", DeviceKind.Mouse, 70, DeviceStatus.DongleMissing, ConnectionType.Wireless24GHz, false, now.AddHours(-3))
+            };
+            List<BatteryReading> list = new List<BatteryReading>();
+            for (int i = 0; i < all.Length && i < Math.Max(1, count); i++) list.Add(all[i]);
+            return list;
+        }
+
+        private static BatteryReading Sample(string id, string name, DeviceKind kind, int percent, DeviceStatus status,
+            ConnectionType connection, bool fresh, DateTime updated)
+        {
+            BatteryReading r = new BatteryReading();
+            r.DeviceId = "preview:" + id;
+            r.DeviceName = name;
+            r.DeviceType = kind;
+            r.BatteryPercent = percent;
+            r.Status = status;
+            r.Connection = connection;
+            r.IsFresh = fresh;
+            r.LastUpdated = updated;
+            return r;
+        }
+
+        private static void PumpMessages(int frames)
+        {
+            for (int i = 0; i < frames; i++)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(16);
+            }
+        }
+
+        // 只截面板与工作区相交的部分；超出工作区的尺寸写进 <png>.txt；
+        // 贴底模式下据此度量“被屏幕底边裁掉多少”，不必截到桌面上的其它内容
+        private void Capture(string file, Rectangle workArea)
+        {
+            Rectangle bounds = popupForm.Bounds;
+            Rectangle visible = Rectangle.Intersect(bounds, workArea);
+            using (StreamWriter writer = new StreamWriter(file + ".txt"))
+            {
+                writer.WriteLine("popup x=" + bounds.X + " y=" + bounds.Y + " w=" + bounds.Width + " h=" + bounds.Height);
+                writer.WriteLine("workArea top=" + workArea.Top + " bottom=" + workArea.Bottom + " h=" + workArea.Height);
+                writer.WriteLine("overflow top=" + Math.Max(0, workArea.Top - bounds.Top) +
+                                 " right=" + Math.Max(0, bounds.Right - workArea.Right) +
+                                 " bottom=" + Math.Max(0, bounds.Bottom - workArea.Bottom));
+            }
+            if (visible.Width <= 0 || visible.Height <= 0) return;
+            using (Bitmap bmp = new Bitmap(visible.Width, visible.Height))
             using (Graphics g = Graphics.FromImage(bmp))
             {
-                g.CopyFromScreen(popupForm.Left, popupForm.Top, 0, 0, bmp.Size);
+                g.CopyFromScreen(visible.Left, visible.Top, 0, 0, bmp.Size);
                 bmp.Save(file, System.Drawing.Imaging.ImageFormat.Png);
             }
         }
