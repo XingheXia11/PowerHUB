@@ -4,16 +4,18 @@
 
 # PowerHUB
 
-**Windows System & Device Hub** —— 托盘里切换电源计划、查看无线外设电量；由原 PowerPlanTray 项目模块化升级而来
+**Windows 托盘电源计划与外设电量工具**
 
-![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows11&logoColor=white)
-![Runtime](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E5%BA%93-Windows%20%E8%87%AA%E5%B8%A6-5C2D91)
-![Memory](https://img.shields.io/badge/%E5%86%85%E5%AD%98-%E6%97%A0%E5%BC%BA%E5%88%B6%E6%B8%85%E7%90%86%E5%BE%AA%E7%8E%AF-lightgrey)
-![License](https://img.shields.io/badge/License-MIT-yellow)
+切换 Windows 电源计划，并查看受支持的无线外设电量。
 
-🟢 **绿 · 电影 / 影音** &nbsp;&nbsp;|&nbsp;&nbsp; 🔵 **蓝 · 日常 & AI** &nbsp;&nbsp;|&nbsp;&nbsp; 🔴 **红 · 高性能 & 游戏**
+[![Latest Release](https://img.shields.io/github/v/release/XingheXia11/PowerHUB?label=latest%20release)](https://github.com/XingheXia11/PowerHUB/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/XingheXia11/PowerHUB/total)](https://github.com/XingheXia11/PowerHUB/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-<img src="assets/icon-green.png" width="72"/> <img src="assets/icon-blue.png" width="72"/> <img src="assets/icon-red.png" width="72"/>
+[**下载最新版 PowerHUB.exe**](https://github.com/XingheXia11/PowerHUB/releases/latest/download/PowerHUB.exe)
+· [所有版本](https://github.com/XingheXia11/PowerHUB/releases)
+
+<img src="assets/screenshots/powerhub-overview.png" width="360" alt="PowerHUB 控制面板"/>
 
 </div>
 
@@ -21,52 +23,44 @@
 
 ## ✨ 特性
 
-- **悬浮快速菜单**：右键托盘图标弹出控制中心风格面板，顶部显示应用与当前模式；电源计划使用轻量档位色标记，当前项以主色容器和对勾突出；设备以连续分组列表展示状态、电量与连接方式，低电量行使用错误语义容器，电量进度使用统一线性图表；再次右键、点击面板外或按 Esc 收起。面板高度不超过所在屏幕工作区：设备或计划很多时先压缩设备列表（至少留一行）、再压缩电源模式列表（至少留一排），被压缩的列表在面板内滚动，右侧细滑块可拖动，也支持滚轮与 ↑/↓/PgUp/PgDn
-- **电量条缓动**：电量变化时进度条平滑过渡到新位置（约 0.3 秒），百分比数字立即更新；面板重建时不播放动画
-- **低电量提醒**：设备电量跌破阈值（默认 20%）且未在充电时托盘弹一次气泡提醒，同一阈值内设备列表行、数字与电量条使用错误语义色；同一设备回升或开始充电后复位，不会重复打扰
-- **外设电量**：面板里直接显示迈从（MCHOSE）鼠标与 ATK N9 V2 系列耳机的电量、充电状态与连接方式（2.4 GHz / USB 线缆），说明文字前带对应的小图标（充电闪电、Wi-Fi、蓝牙、USB 插头、休眠月亮、拔出等），休眠时保留上次读数；直接读 2.4G 接收器的 HID 报告，不需要装厂商软件，可与 ATK HUB / M HUB 同时运行
-- **设置页**：底部工具条齿轮进入，支持在简体中文和 English 间切换；主题 / 电量监控 / 刷新间隔 / 保留上次读数 / 显示已断开设备 / 低电量提醒与阈值都能直接改，改完立即生效并写入 INI；设置项按「外观 / 设备电量」分区，同一分区合并为带细分隔线的分组卡片；蓝色保持品牌主色，设备与设置类别图标使用克制的青、绿、紫、橙辅助色，低电量阈值使用错误语义色；主题控件支持键盘方向键，开关和按钮支持 Enter / Space，所有可操作项提供焦点提示；电量监控关闭时其余电量设置置灰不可调，低电量提醒关闭时阈值置灰；阈值与刷新间隔的 − / + 支持按住连发；面板高度变化时保持底边不动并始终留在屏幕内；左下「返回」或 Esc 回到主界面
-- **内联自启动开关**：面板内直接提供「开机自启动」开关，无需进入二级页面；切换后回读注册表实际状态，失败会提示
-- **主题**：默认跟随 Windows 深浅色模式；面板右上角胶囊以居中文本显示当前主题，可手动在 跟随系统 / 浅色 / 深色 之间轮换。采用 Material 3 天蓝主色、青/绿/紫/橙辅助色与错误色语义角色，配对浅深主题和 4/8/12/16px 间距标尺；交互状态含悬停、禁用和键盘焦点，并保留低电量动画图表。
-- **模块化架构**：AppConfig / DeviceManager / BatteryProvider / HidEnumerator / ThemeManager 分层，UI 不直接触碰 HID，新增设备只需补一个 Provider；界面层单独拆到 `UI/` 目录：`UiKit` 负责 DPI 度量、Microsoft YaHei UI 字体层级、间距 token、颜色角色与通用绘制，`IconPainter` 用同一张 24×24 网格、同一线宽与圆头端点重绘全部界面图标（设备 / 连接状态 / 设置项 / 主题 / 底栏），`AppIcons` 负责应用/托盘图标，`TrayPopupForm` 负责面板布局与交互，`PopupControls` 放自绘控件
-- **双击直达**：双击托盘图标打开 Windows 电源选项
-- **克制的视觉层级**：Material 3 色彩角色、连续设备列表、统一图标容器和清晰的标题/说明/数值层级；状态色只用于有意义的设备状态和告警
-- **颜色状态化**：图标随激活计划自动变色，不用点开就知道电脑在什么模式
-- **智能排序**：菜单按"性能从弱到强"排列，关键词规则可自定义
-- **双向同步**：系统里改名、切换、增删计划，几秒内自动跟上；面板打开期间也照常轮询，外部切换了计划会原地刷新磁贴与顶部当前模式（不重建面板、不打断滚动位置）
-- **轻量常驻**：单进程、无第三方 UI 框架、无后台服务；菜单按需打开，关闭后继续驻留托盘；不含专门的内存清理循环，占用由 .NET Framework / WinForms / Windows 内存管理共同决定
-- **绿色便携**：单文件 exe，仅依赖 Windows 自带运行库，Win10 / Win11 开箱即用
-- **贴细节**：原生圆角+投影（Win11）、资源管理器重启图标自动恢复、防重复启动、菜单度量与托盘图标都按真实 DPI 出图（16~20px 走简化画法，小尺寸不糊）、欢迎气泡仅首次运行弹一次
+- **电源计划**：托盘面板快速切换计划；外部重命名、切换或增删后自动同步，支持自定义计划分类关键词。
+- **设备电量**：轮询受支持的 2.4 GHz 接收器，显示电量、充电和连接状态；休眠或暂时无法读取时保留最后有效读数。
+- **快速控制面板**：设备状态、低电量提醒、主题、语言和开机自启动均可在面板内管理。
+- **自适应界面**：天蓝主色与多色状态设计，支持浅色、深色和跟随系统；适配 DPI 与屏幕工作区。
+- **便携运行**：单个 Windows 可执行文件，无第三方 UI 框架或后台服务；使用 Windows 自带 .NET Framework。
 
 ## 🚀 快速开始
 
-双击 **`PowerHUB.exe`** 即可运行（仓库里没有 exe 的话，先双击 `build.bat` 编译一个）。首次运行会自动读取旧版 `PowerPlanTray.ini` 并生成新的 `PowerHUB.ini`，旧文件保留作回滚。
+1. 从 [GitHub Releases](https://github.com/XingheXia11/PowerHUB/releases/latest) 下载 `PowerHUB.exe`。
+2. 运行程序。首次启动会在 exe 同目录生成 `PowerHUB.ini`；如检测到旧版 `PowerPlanTray.ini`，会迁移配置并保留旧文件。
+3. 程序启动后常驻系统托盘：右键图标打开面板，双击图标打开 Windows 电源选项。
 
-> 程序启动后常驻托盘。**右键**点击图标打开快速菜单，双击打开 Windows 电源选项。Win11 默认可能将图标收在任务栏右下角的 **^ 溢出区**。
+> Windows 11 可能会将新图标收在任务栏右下角的 `^` 溢出区。首次运行时请确认程序文件夹可写，以便保存配置。
 
-自己编译：克隆仓库后双击 **`build.bat`**（生成 `PowerHUB.exe`）。使用 Windows 自带的 .NET Framework 编译器，**不需要安装任何 SDK**；`build.cmd` 只是兼容入口，内部调用 `build.bat`。
+### 自行编译
 
-## ⚡ 一键复刻作者同款三档电源计划（可选）
+克隆仓库后在 Windows 上运行 `build.bat`，使用系统自带的 .NET Framework 编译器生成 `PowerHUB.exe`，无需安装 SDK。`build.cmd` 是兼容入口。
 
-**双击 `setup_plans.bat`** 即可（或运行下面的命令）：
+## 🔋 支持的设备
+
+目前支持以下接收器协议；不匹配的设备不会被查询：
+
+| 品牌 / 设备 | 连接方式 | 说明 |
+| --- | --- | --- |
+| MCHOSE 鼠标（已验证 A7 Pro） | 2.4 GHz 接收器 | 其他型号需暴露兼容的 HID 集合和电量报告 |
+| ATK N9 V2 系列耳机 | 2.4 GHz 接收器 | 支持产品 ID `1262`、`12D4`、`12D6` |
+
+设备支持依赖接收器协议；蓝牙 BLE 电量和其他品牌接收器目前不支持。设备休眠、关机、断开或接收器拔出时，界面会显示对应状态并按设置保留上次读数。
+
+## ⚡ 可选：配置示例电源计划
+
+仓库提供 `setup_plans.bat` / `setup_plans.ps1`，可创建或更新「电影模式」「AI模式」「游戏模式」三个计划。**运行前请先查看脚本内容**：它会调整 Windows 电源计划参数。脚本仅修改交流电（AC）设置，保留直流电（DC）值，不会主动切换当前活动计划。
+
+这些参数是特定设备上的评估起点，并非所有电脑的通用最佳值。处理器、BIOS、散热和 Windows 配置都会影响结果；运行后请自行检查计划设置和设备表现。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File setup_plans.ps1
+powershell -ExecutionPolicy Bypass -File .\setup_plans.ps1
 ```
-
-| 模式 | 处理器状态(AC) | USB/PCIe 省电 | 睡眠(AC) | 适用场景 |
-| --- | :---: | :---: | :---: | --- |
-| 🟢 电影模式 | 5% ~ 99%（限制睿频） | 开 | 从不 | 看片：风扇安静、播放不中断 |
-| 🔵 AI模式 | 5% ~ 99%（限制睿频） | 关 | 从不 | AI 开发：训练/推理长任务不中断 |
-| 🔴 游戏模式 | 5% ~ 100%（睿频全开） | 关 | 从不 | CS2 等竞技游戏：峰值性能 |
-
-- **只配置交流电(AC)**：脚本只写 AC 参数，不主动覆盖直流电(DC)。新复制的计划 DC 沿用“平衡”母本，已有计划保留原 DC 值；每项写完回读校验并核对 DC 未被改动
-- **三档参数是首轮评估基线，不是普适最优值**：来自特定笔记本环境，处理器代际、厂商 BIOS、电源管理模式、散热设计与 Windows 版本都会影响结果，需实机对比任务耗时、频率/温度趋势、噪声或帧率后再决定是否调整，切勿仅凭参数名称推断性能
-- **核心停驻(Park)默认保留系统/“平衡”行为**：不再对三档强制设为 100；仅当高性能档实测确有收益时才考虑显式设值
-- **新增 AC 显示器关闭超时**（默认 15 分钟，可在脚本顶部 `$DisplayOffMinAC` 调整）：与系统睡眠分开管理，无人操作时关屏，后台编译/长任务继续运行。**关闭显示器不等于系统睡眠**；合盖动作由 Windows/厂商设置另行控制，本工具不声称能保证合盖后持续运行
-- 脚本**幂等**：已存在同名计划只刷新参数，绝不重复创建；不切换你当前正在使用的计划（仅当活动方案本身被更新时重新应用一次）
-- **每项写完回读校验**：本机不存在的设置打印“本机不存在”，不当成成功也不中断脚本；任一失败/警告在最后统一汇总
-- **无需管理员权限**（电源计划按用户存储）
 
 ## 🔧 配置文件
 
@@ -81,9 +75,9 @@ DebugLog=0
 
 [Power]
 RefreshIntervalMs=3000
-WeakWords=电影,办公,节能,省电,低热,低耗,低功耗
+WeakWords=Movie,电影,办公,节能,省电,低热,低耗,低功耗
 MidWords=AI,平衡
-StrongWords=游戏,卓越,高性能,极致
+StrongWords=Game,游戏,卓越,高性能,极致
 
 [DeviceBattery]
 Enabled=1
@@ -98,33 +92,26 @@ ShowDeviceBattery=1
 ShowPowerPlan=1
 ```
 
-计划名称命中哪组关键词，就归入哪一档（决定菜单顺序与图标颜色）；`Theme=System/Light/Dark` 控制面板配色，`Language=zh/en` 控制界面语言；日志在 `%LocalAppData%\PowerHUB\PowerHUB.log`，把 `DebugLog` 设为 `1` 可记录每次 HID 查询。`LowBatteryAlert` / `LowBatteryThreshold`（5~50）控制低电量气泡提醒，阈值同时决定设备卡片的低电量状态色。
+计划名称命中哪组关键词，就归入对应档位（决定菜单顺序与图标颜色）；默认关键词包含 `Movie`、`AI`、`Game` 及常见中文计划名称。`Theme=System/Light/Dark` 控制主题，`Language=zh/en` 控制语言。设置页中的选项会自动写入此文件；`LowBatteryAlert` 与 `LowBatteryThreshold`（5~50）控制低电量提醒和状态色。需要诊断时可将 `DebugLog` 设为 `1`，日志保存在 `%LocalAppData%\PowerHUB\PowerHUB.log`。
 
-运行 `PowerHUB.exe /export-icons` 可重新导出三档 256px 图标到 `assets/`（README 配图）。
+## 🧩 设备读取细节
 
-## 🔋 外设电量
+只有协议匹配的 HID 集合会交给对应的 Provider 查询；读取失败不会覆盖最后一次有效电量。轮询默认每 20 秒一次，可在设置页调整。
 
-托盘面板「已连接设备」区域直接向 2.4G 接收器查询，不启动、不依赖厂商驱动软件；所有读取都走 `IBatteryProvider`，失败不会覆盖最后一次有效读数：
+<details>
+<summary>支持协议与状态处理</summary>
+
+所有读取都由 `IBatteryProvider` 处理，不需要启动厂商软件：
 
 | 设备 | 识别方式 | 协议 |
 | --- | --- | --- |
-| 迈从 MCHOSE 鼠标 | 接收器 VID `5253`（如 A7 Pro，PID `1020`） | 厂商集合 `FF01:0001`，feature report `0x12`/`0x11`，负载取反；读电量与充电位，走线时显示「USB 线缆」 |
-| ATK N9 V2 系列耳机 | `373B:1262` / `12D4` / `12D6` | 厂商集合 `FF90:0001`，写 `55 65 01`，回包 `55 65 LL SS`（电池/充电/满电） |
+| MCHOSE 鼠标 | 接收器 VID `5253`（已验证 A7 Pro） | 厂商集合 `FF01:0001`，feature report `0x12` / `0x11` |
+| ATK N9 V2 系列耳机 | VID/PID `373B:1262`、`373B:12D4`、`373B:12D6` | 厂商集合 `FF90:0001`，通过报告读取电量与充电状态 |
 
-- 后台线程轮询（默认 20 秒），UI 不阻塞；鼠标休眠、耳机关机、断开、接收器拔出分别显示为「已休眠 / 设备已关机 / 设备已断开 / 接收器已拔出」，并保留最后一次有效电量
-- 设备身份按 HID 接口 Instance ID 区分，同型号两只接收器会显示成两行，重名自动加 `#2`
-- 托盘提示同步显示，例如：`电源计划：AI模式 · 鼠标 98% · 耳机 30%`
-- 只识别上表协议；其他品牌/型号的接收器不会被查询
-- 与厂商软件共存已实测（ATK HUB 服务运行时仍可读取）
+- 默认后台轮询不阻塞界面；休眠、关机、断开或接收器拔出会显示对应状态，并可保留最后一次有效读数。
+- 不支持 BLE 电量读取，也不会查询未匹配上述协议的接收器。
 
-## 🔭 暂未支持（有意为之）
-
-- **BLE 蓝牙外设电量**：需要 `BluetoothGATTGetCharacteristicValue` 一族结构体（`BTH_LE_GATT_*`）与真实 BLE 设备实测对齐后才能上线；没有硬件验证过的原生结构体代码不进主程序。计划：先用只读探针在真实设备上确认结构体布局与电量特征（Battery Service `0x180F` / Battery Level `0x2A19`），再实现默认关闭的 Provider
-- **更多品牌 2.4G 接收器**：每个厂商都有私有协议，需要拿到协议样本（抓包或厂商文档）并实机验证后才能加 Provider；本项目不盲发未知 HID 指令。新增方式不变：在 `Devices/` 下实现 `IBatteryProvider`，并在 `DeviceManager` 注册
-
-## 🧹 关于内存占用
-
-纯 WinForms + 系统电源 API（无第三方依赖），进程本身很轻。程序**不包含专门的内存清理循环**（不做定时 GC、`EmptyWorkingSet` 或 `SetProcessWorkingSetSize` 强制修剪）：实际占用由 .NET Framework、WinForms 和 Windows 内存管理共同决定，任务管理器里的工作集数值会随系统调度波动，属正常现象。这里不把单次工作集数值当作优化目标，关注点是长时间空闲下无持续增长、无明显唤醒开销。
+</details>
 
 ## ❓ 常见问题
 
@@ -173,7 +160,7 @@ PowerHUB/                     （仓库与本地目录同名）
 │   ├── TrayPopupForm.cs       悬浮面板：主界面 / 设置页布局与交互
 │   └── PopupControls.cs       自绘控件：模式磁贴、设备卡片、设置行、滚动视口等
 ├── Utils/                     Logger / IniHelper
-├── Tests/                     硬件冒烟测试、UI 预览、图标生成、HID 描述符探针
+├── Tests/                     设备冒烟测试、UI 预览与图标生成脚本
 ├── build.bat                  一键编译（输出 PowerHUB.exe）
 ├── assets/Icons/powerhub.ico  PowerHUB 图标
 └── setup_plans.ps1            可选：一键创建三档电源计划
@@ -184,7 +171,14 @@ PowerHUB/                     （仓库与本地目录同名）
 - 首次运行 `PowerHUB.exe` 会迁移旧版 `PowerPlanTray.ini` 到 `PowerHUB.ini`，旧文件不删除
 - 若注册表里有旧版 `PowerPlanTray` 自启动项，会改写为 `PowerHUB` 并在确认成功后删除旧值
 - 同目录发现旧版 `PowerPlanTray.exe` 进程时会先尝试优雅关闭，2 秒后仍存活才结束进程
-- 回滚：从 GitHub Releases 下载 `v1.9.0` 附件里的 `PowerPlanTray.exe` 运行即可；历史源码在 Git 提交记录里
+- 如需回滚，可从 [历史 Releases](https://github.com/XingheXia11/PowerHUB/releases) 下载旧版；旧版配置文件会保留。
+
+## 🧪 开发与测试
+
+- `build.bat`：在 Windows 上编译主程序。
+- `Tests/build-preview.cmd`：编译用于 UI 预览截图的版本。
+- `Tests/run-tests.cmd`：运行设备冒烟测试；测试会枚举并查询本机匹配的 HID 设备，结果会因连接的硬件而异。
+- 新增设备支持时，在 `Devices/` 中实现 `IBatteryProvider`，并在 `DeviceManager` 注册；仅对已验证的协议发送查询。
 
 ## 卸载
 
@@ -193,3 +187,9 @@ PowerHUB/                     （仓库与本地目录同名）
 ## License
 
 [MIT](LICENSE)
+
+## English
+
+PowerHUB is a portable Windows tray utility for switching power plans and checking battery status from supported MCHOSE and ATK 2.4 GHz receivers. It includes a compact control panel, configurable themes and startup behavior, and does not require third-party UI frameworks.
+
+Download the latest [`PowerHUB.exe`](https://github.com/XingheXia11/PowerHUB/releases/latest/download/PowerHUB.exe) from [GitHub Releases](https://github.com/XingheXia11/PowerHUB/releases). BLE battery reporting and unlisted receiver protocols are not supported.
